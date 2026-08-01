@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+colearn.db
+.env
+node_modules/
+.next/
+*.eml
+.pytest_cache/
