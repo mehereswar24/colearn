@@ -1,13 +1,20 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
+import Markdown from "@/components/Markdown";
 import { api } from "@/lib/api";
+import type { WsClient } from "@/lib/ws";
 
 type ArtifactSummary = {
   id: string; kind: string; title: string | null; is_ai: boolean;
   content: Record<string, unknown>; created_at: string;
 };
 
-export default function RoomTabs({ roomId, meId }: { roomId: string; meId: string }) {
+type TabsProps = {
+  roomId: string; meId: string;
+  ws?: WsClient | null; lockedBlocks?: Record<string, string>;
+};
+
+export default function RoomTabs({ roomId, meId, ws, lockedBlocks }: TabsProps) {
   const [tab, setTab] = useState<"notes" | "quiz" | "res" | "path">("notes");
   return (
     <div style={{ padding: "0 8px" }}>
@@ -18,7 +25,10 @@ export default function RoomTabs({ roomId, meId }: { roomId: string; meId: strin
               className={`btn sm ${tab === k ? "" : "ghost"}`}>{label}</button>
           ))}
       </div>
-      {tab === "notes" && <NotesTab roomId={roomId} />}
+      {tab === "notes" && (
+        <NotesTab roomId={roomId} meId={meId} ws={ws}
+          lockedBlocks={lockedBlocks ?? {}} />
+      )}
       {tab === "quiz" && <QuizTab roomId={roomId} />}
       {tab === "res" && <ResourcesTab roomId={roomId} meId={meId} />}
       {tab === "path" && <PathTab roomId={roomId} meId={meId} />}
@@ -28,7 +38,10 @@ export default function RoomTabs({ roomId, meId }: { roomId: string; meId: strin
 
 /* ---------------- Notes (G1) ---------------- */
 
-function NotesTab({ roomId }: { roomId: string }) {
+function NotesTab({ roomId, meId, ws, lockedBlocks }: {
+  roomId: string; meId: string; ws?: WsClient | null;
+  lockedBlocks: Record<string, string>;
+}) {
   const [note, setNote] = useState<ArtifactSummary | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -39,11 +52,28 @@ function NotesTab({ roomId }: { roomId: string }) {
     [roomId]);
   useEffect(() => { load(); }, [load]);
 
+  function startEdit(blockId: string, md: string) {
+    setEditing(blockId);
+    setDraft(md);
+    if (note) {
+      ws?.send({ t: "note_lock", room_id: roomId,
+                 artifact_id: note.id, block_id: blockId });
+    }
+  }
+
+  function stopEdit(blockId: string) {
+    setEditing(null);
+    if (note) {
+      ws?.send({ t: "note_unlock", room_id: roomId,
+                 artifact_id: note.id, block_id: blockId });
+    }
+  }
+
   async function saveBlock(blockId: string) {
     await api(`/artifacts/${note!.id}`, {
       method: "PATCH", body: JSON.stringify({ block_id: blockId, md: draft }),
     }).catch((e) => alert(e.message));
-    setEditing(null);
+    stopEdit(blockId);
     load();
   }
   async function addBlock() {
@@ -64,33 +94,40 @@ function NotesTab({ roomId }: { roomId: string }) {
           Shared notes for this room. AI summaries land here too (/summarize).
         </div>
       )}
-      {blocks.map((b) => (
-        <div className="card" key={b.id} style={{ padding: 12, marginBottom: 8 }}>
-          {editing === b.id ? (
-            <>
-              <textarea className="input" rows={4} value={draft}
-                onChange={(e) => setDraft(e.target.value)} />
-              <div className="row" style={{ marginTop: 8 }}>
-                <button className="btn sm" onClick={() => saveBlock(b.id)}>Save</button>
-                <button className="btn ghost sm" onClick={() => setEditing(null)}>Cancel</button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div style={{ whiteSpace: "pre-wrap", fontSize: 14 }}>{b.md}</div>
-              <div className="row" style={{ marginTop: 6 }}>
-                {b.author_id === null && <span className="chip dim">AI</span>}
-                {b.author_id !== null && (
-                  <button className="btn ghost sm"
-                    onClick={() => { setEditing(b.id); setDraft(b.md); }}>
-                    Edit
-                  </button>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      ))}
+      {blocks.map((b) => {
+        const lockedBy = note ? lockedBlocks[`${note.id}:${b.id}`] : undefined;
+        const lockedByOther = Boolean(lockedBy && lockedBy !== meId);
+        return (
+          <div className="card" key={b.id} style={{ padding: 12, marginBottom: 8 }}>
+            {editing === b.id ? (
+              <>
+                <textarea className="input" rows={4} value={draft}
+                  onChange={(e) => setDraft(e.target.value)} />
+                <div className="row" style={{ marginTop: 8 }}>
+                  <button className="btn sm" onClick={() => saveBlock(b.id)}>Save</button>
+                  <button className="btn ghost sm" onClick={() => stopEdit(b.id)}>Cancel</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: 14 }}><Markdown>{b.md}</Markdown></div>
+                <div className="row" style={{ marginTop: 6 }}>
+                  {b.author_id === null && <span className="chip dim">AI</span>}
+                  {lockedByOther && (
+                    <span className="chip dim">✎ someone is editing…</span>
+                  )}
+                  {b.author_id !== null && !lockedByOther && (
+                    <button className="btn ghost sm"
+                      onClick={() => startEdit(b.id, b.md)}>
+                      Edit
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
       <textarea className="input" rows={2} placeholder="Add a note block…"
         value={adding} onChange={(e) => setAdding(e.target.value)} />
       <button className="btn sm" style={{ marginTop: 6 }} onClick={addBlock}

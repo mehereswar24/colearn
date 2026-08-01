@@ -6,10 +6,27 @@ import { api, type Me } from "@/lib/api";
 export default function Settings() {
   const [me, setMe] = useState<Me | null>(null);
   const [saved, setSaved] = useState(false);
+  const [handleDraft, setHandleDraft] = useState("");
 
   useEffect(() => {
-    api<Me>("/auth/me").then(setMe).catch(() => {});
+    api<Me>("/auth/me").then((m) => {
+      setMe(m);
+      setHandleDraft(m.handle);
+    }).catch(() => {});
   }, []);
+
+  async function saveHandle() {
+    try {
+      const next = await api<Me>("/me/handle", {
+        method: "PATCH", body: JSON.stringify({ handle: handleDraft }),
+      });
+      setMe(next);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "Failed");
+    }
+  }
 
   async function patch(update: Record<string, unknown>) {
     const next = await api<Me>("/me/settings", {
@@ -82,6 +99,20 @@ export default function Settings() {
           </div>
         </div>
         {saved && <div className="notice" style={{ marginTop: 14 }}>Saved.</div>}
+
+        <h1 style={{ fontSize: 16, margin: "28px 0 10px" }}>Identity</h1>
+        <div className="card">
+          <div className="row">
+            <div className="grow" style={{ fontSize: 14 }}>
+              <b>Handle</b> — your public name. Changeable once every 30 days.
+            </div>
+            <input className="input" style={{ width: 180 }} value={handleDraft}
+              onChange={(e) => setHandleDraft(e.target.value.toLowerCase())}
+              pattern="[a-z0-9-]{3,24}" />
+            <button className="btn ghost sm" disabled={handleDraft === me.handle}
+              onClick={saveHandle}>Save</button>
+          </div>
+        </div>
 
         <h1 style={{ fontSize: 16, margin: "28px 0 10px" }}>Your data</h1>
         <div className="card">

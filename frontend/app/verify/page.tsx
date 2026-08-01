@@ -9,6 +9,21 @@ function VerifyForm() {
   const [email, setEmail] = useState(params.get("email") ?? "");
   const [code, setCode] = useState("");
   const [err, setErr] = useState("");
+  const [cooldown, setCooldown] = useState(0);
+
+  async function resend() {
+    if (cooldown > 0 || !email) return;
+    await api("/auth/resend", {
+      method: "POST", body: JSON.stringify({ email }),
+    }).catch(() => {});
+    setCooldown(60);
+    const iv = setInterval(() => {
+      setCooldown((c) => {
+        if (c <= 1) clearInterval(iv);
+        return c - 1;
+      });
+    }, 1000);
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -45,7 +60,12 @@ function VerifyForm() {
       </div>
       <button className="btn" style={{ width: "100%" }}>Verify</button>
       {err && <div className="error">{err}</div>}
-      <div className="foot">
+      <div className="foot row">
+        <button type="button" className="btn ghost sm" onClick={resend}
+          disabled={cooldown > 0}>
+          {cooldown > 0 ? `Resend in ${cooldown}s` : "Resend code"}
+        </button>
+        <span className="grow" />
         <a href="/chat">Skip for now →</a>
       </div>
     </form>

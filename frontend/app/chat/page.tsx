@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import Markdown from "@/components/Markdown";
 import Shell from "@/components/Shell";
 import { api, streamChat } from "@/lib/api";
 
@@ -56,22 +57,27 @@ export default function Chat() {
     setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   }
 
+  const [sharePick, setSharePick] = useState<{ content: string;
+    rooms: { id: string; name: string | null }[] } | null>(null);
+
   async function shareToRoom(content: string) {
     // G5: explicit, user-initiated — the only path tutor content reaches others
-    const rooms = await api<{ id: string; name: string | null }[]>("/rooms");
-    const open = rooms.filter((r) => !("archived" in r) || !r.archived);
+    const rooms = await api<{ id: string; name: string | null;
+      archived: boolean }[]>("/rooms");
+    const open = rooms.filter((r) => !r.archived);
     if (open.length === 0) {
       alert("You're not in any rooms yet — accept a match first.");
       return;
     }
-    const names = open.map((r, i) => `${i + 1}. ${r.name ?? "room"}`).join("\n");
-    const pick = prompt(`Share a 600-char excerpt to which room?\n${names}\n\nEnter number:`);
-    const idx = Number(pick) - 1;
-    if (!pick || Number.isNaN(idx) || !open[idx]) return;
-    await api(`/rooms/${open[idx].id}/share`, {
-      method: "POST", body: JSON.stringify({ content: content.slice(0, 600) }),
+    setSharePick({ content: content.slice(0, 600), rooms: open });
+  }
+
+  async function doShare(roomId: string) {
+    if (!sharePick) return;
+    await api(`/rooms/${roomId}/share`, {
+      method: "POST", body: JSON.stringify({ content: sharePick.content }),
     });
-    alert("Shared.");
+    setSharePick(null);
   }
 
   async function send(text?: string) {
@@ -164,7 +170,11 @@ export default function Chat() {
             )}
             {msgs.map((m, i) => (
               <div key={m.id ?? i} className={`msg ${m.role}`}>
-                {m.content || (streaming && i === msgs.length - 1 ? "…" : "")}
+                {m.role === "assistant"
+                  ? (m.content
+                      ? <Markdown>{m.content}</Markdown>
+                      : (streaming && i === msgs.length - 1 ? "…" : ""))
+                  : m.content}
                 {m.role === "assistant" && m.content && !streaming && (
                   <div style={{ marginTop: 8 }}>
                     <button className="btn ghost sm"
@@ -193,6 +203,22 @@ export default function Chat() {
           </div>
         </section>
       </div>
+      {sharePick && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)",
+                      display: "grid", placeItems: "center", zIndex: 90 }}
+          onClick={() => setSharePick(null)}>
+          <div className="card" style={{ width: 380 }} onClick={(e) => e.stopPropagation()}>
+            <b style={{ display: "block", marginBottom: 10 }}>Share excerpt to…</b>
+            {sharePick.rooms.map((r) => (
+              <button key={r.id} className="item" onClick={() => doShare(r.id)}>
+                <div className="t">{r.name ?? "Study room"}</div>
+              </button>
+            ))}
+            <button className="btn ghost sm" style={{ marginTop: 8 }}
+              onClick={() => setSharePick(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
     </Shell>
   );
 }

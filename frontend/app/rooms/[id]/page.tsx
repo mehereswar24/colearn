@@ -1,6 +1,7 @@
 "use client";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import Markdown from "@/components/Markdown";
 import Shell from "@/components/Shell";
 import RoomTabs from "@/components/RoomTabs";
 import { api, type Me } from "@/lib/api";
@@ -12,6 +13,8 @@ type RoomDetail = {
   members: { user_id: string; handle: string; role: string }[];
   online: string[]; my_role: string;
   eligible_for_graduation: boolean; invite_code: string | null;
+  match_id: string | null; my_match_feedback: string | null;
+  human_msg_count: number;
 };
 type RoomMsg = {
   id: string; author_id: string | null; author_handle: string | null;
@@ -29,6 +32,7 @@ export default function RoomPage() {
   const [typing, setTyping] = useState<string | null>(null);
   const [sideTab, setSideTab] = useState<"about" | "artifacts">("about");
   const [gradName, setGradName] = useState("");
+  const [lockedBlocks, setLockedBlocks] = useState<Record<string, string>>({});
   const wsRef = useRef<WsClient | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -60,6 +64,15 @@ export default function RoomPage() {
         typingTimer.current = setTimeout(() => setTyping(null), 3000);
       } else if (e.t === "artifact") {
         // resource auto-captured etc. — sidebar refetches on next open
+      } else if (e.t === "note_locked") {
+        setLockedBlocks((prev) => ({ ...prev,
+          [`${e.artifact_id}:${e.block_id}`]: e.user_id as string }));
+      } else if (e.t === "note_unlocked") {
+        setLockedBlocks((prev) => {
+          const next = { ...prev };
+          delete next[`${e.artifact_id}:${e.block_id}`];
+          return next;
+        });
       }
     });
     ws.connect();
@@ -97,6 +110,31 @@ export default function RoomPage() {
       method: "POST", body: JSON.stringify({ name, description: "" }),
     }).catch((e) => alert(e.message));
     loadRoom();
+  }
+
+  async function sendFeedback(value: "up" | "down") {
+    if (!room?.match_id) return;
+    await api(`/matches/${room.match_id}/feedback`, {
+      method: "POST", body: JSON.stringify({ value }),
+    }).catch(() => {});
+    loadRoom();
+  }
+
+  async function blockUser(userId: string, handle: string) {
+    if (!confirm(`Block ${handle}? You will never be matched or share rooms again.`)) return;
+    await api(`/users/${userId}/block`, { method: "POST" });
+    alert(`${handle} blocked.`);
+  }
+
+  async function reportUser(userId: string, handle: string) {
+    const note = prompt(`Report ${handle} — what happened?`);
+    if (note === null) return;
+    await api("/reports", {
+      method: "POST",
+      body: JSON.stringify({ subject_type: "user", subject_id: userId,
+                             reason: "user_report", note }),
+    });
+    alert("Reported. A moderator will review.");
   }
 
   async function invite() {
@@ -142,6 +180,14 @@ export default function RoomPage() {
             </div>
           )}
 
+          {room?.match_id && !room.my_match_feedback
+            && (room.human_msg_count ?? 0) >= 20 && (
+            <div className="notice row" style={{ margin: "10px 20px 0" }}>
+              <span className="grow">Was this a good match?</span>
+              <button className="btn ghost sm" onClick={() => sendFeedback("up")}>👍</button>
+              <button className="btn ghost sm" onClick={() => sendFeedback("down")}>👎</button>
+            </div>
+          )}
           <div className="msgs">
             {msgs.map((m) => {
               const mine = m.author_id === me?.id;
@@ -155,7 +201,7 @@ export default function RoomPage() {
                       {m.is_ai ? "AI facilitator" : m.author_handle}
                     </div>
                   )}
-                  {m.content}
+                  {m.is_ai ? <Markdown>{m.content}</Markdown> : m.content}
                 </div>
               );
             })}
@@ -200,7 +246,8 @@ export default function RoomPage() {
           </div>
 
           {sideTab === "artifacts" && me && (
-            <RoomTabs roomId={id} meId={me.id} />
+            <RoomTabs roomId={id} meId={me.id} ws={wsRef.current}
+              lockedBlocks={lockedBlocks} />
           )}
 
           {sideTab === "about" && (
@@ -220,8 +267,16 @@ export default function RoomPage() {
                   <span style={{ color: online.includes(m.user_id) ? "var(--green)" : "var(--text-faint)" }}>●</span>
                   <span className="grow">{m.handle}</span>
                   {m.role === "founder" && <span className="chip dim">founder</span>}
-                  {m.user_id !== me?.id && room?.kind !== "dm" && (
-                    <button className="btn ghost sm" onClick={() => dm(m.user_id)}>DM</button>
+                  {m.user_id !== me?.id && (
+                    <>
+                      {room?.kind !== "dm" && (
+                        <button className="btn ghost sm" onClick={() => dm(m.user_id)}>DM</button>
+                      )}
+                      <button className="btn ghost sm" title="Report"
+                        onClick={() => reportUser(m.user_id, m.handle)}>⚑</button>
+                      <button className="btn danger sm" title="Block"
+                        onClick={() => blockUser(m.user_id, m.handle)}>⛔</button>
+                    </>
                   )}
                 </div>
               ))}

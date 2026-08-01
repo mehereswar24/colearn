@@ -1,6 +1,7 @@
 "use client";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import Markdown from "@/components/Markdown";
 import Shell from "@/components/Shell";
 import { api } from "@/lib/api";
 
@@ -59,7 +60,7 @@ export default function ThreadPage() {
         {p.is_ai && <span className="chip dim">AI</span>}
         {p.edited && <span style={{ fontSize: 12, color: "var(--text-faint)" }}>edited</span>}
       </div>
-      <div style={{ whiteSpace: "pre-wrap", fontSize: 14.5 }}>{p.content}</div>
+      <div style={{ fontSize: 14.5 }}><Markdown>{p.content}</Markdown></div>
       <div className="row" style={{ marginTop: 8 }}>
         {EMOJI.map((e) => (
           <button key={e} className="btn ghost sm" onClick={() => react(p.id, e)}>
