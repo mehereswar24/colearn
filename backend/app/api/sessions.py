@@ -129,6 +129,14 @@ def list_messages(session_id: str, before: str | None = None, limit: int = 50,
     ]
 
 
+def _persist_assistant(db: DbSession, sess: LearningSession, content: str,
+                       interrupted: bool) -> None:
+    if content or interrupted:
+        db.add(Message(session_id=sess.id, role="assistant",
+                       content=content, interrupted=interrupted))
+        tutor.touch(db, sess)
+
+
 def _post_reply_work(session_id: str, user_id: str) -> None:
     """Background after a reply: title, summary, snapshot, profile refresh."""
     db = get_sessionmaker()()
@@ -160,20 +168,23 @@ def send_message(session_id: str, body: MessageIn, request: Request,
     def event_stream():
         parts: list[str] = []
         interrupted = False
+        error_event = None
         try:
             for delta in tutor.stream_reply(db, sess):
                 parts.append(delta)
                 yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
+        except GeneratorExit:
+            # Client disconnected: persist the partial reply, but never yield again.
+            interrupted = True
+            _persist_assistant(db, sess, "".join(parts), interrupted=True)
+            raise
         except Exception as e:  # provider failure mid-stream
             interrupted = True
-            yield f"event: error\ndata: {json.dumps({'detail': str(e)[:200]})}\n\n"
-        finally:
-            content = "".join(parts)
-            if content or interrupted:
-                db.add(Message(session_id=sess.id, role="assistant",
-                               content=content, interrupted=interrupted))
-                tutor.touch(db, sess)
-            yield f"event: done\ndata: {json.dumps({'interrupted': interrupted})}\n\n"
+            error_event = f"event: error\ndata: {json.dumps({'detail': str(e)[:200]})}\n\n"
+        _persist_assistant(db, sess, "".join(parts), interrupted=interrupted)
+        if error_event:
+            yield error_event
+        yield f"event: done\ndata: {json.dumps({'interrupted': interrupted})}\n\n"
 
     background.add_task(_post_reply_work, sess.id, user.id)
     return StreamingResponse(event_stream(), media_type="text/event-stream")

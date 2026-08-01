@@ -4,18 +4,46 @@ Two fresh accounts each chat ~3 exchanges on adjacent topics -> snapshots
 derive in the background -> matcher proposes -> double-accept -> room opens
 with a facilitator intro.
 
-Usage: python scripts/smoke_mvp.py   (API must be running on :8020)
+Self-contained: launches its own API on :8021 with a fresh scratch DB so
+results never depend on (or pollute) the dev database.
+
+Usage: python scripts/smoke_mvp.py
 """
+import atexit
+import os
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "backend"))
 
-BASE = "http://localhost:8020/api/v1"
+PORT = 8021
+BASE = f"http://localhost:{PORT}/api/v1"
+SCRATCH_DB = Path(tempfile.mkdtemp(prefix="colearn-smoke-")) / "smoke.db"
+os.environ["DATABASE_URL"] = f"sqlite:///{SCRATCH_DB}"
+
+
+def start_server() -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [str(REPO / ".venv" / "Scripts" / "python.exe"), "-m", "uvicorn",
+         "app.main:app", "--port", str(PORT), "--log-level", "warning"],
+        cwd=str(REPO / "backend"),
+        env={**os.environ},
+    )
+    atexit.register(proc.terminate)
+    for _ in range(60):
+        try:
+            httpx.get(f"http://localhost:{PORT}/healthz", timeout=2)
+            return proc
+        except httpx.TransportError:
+            time.sleep(0.5)
+    raise RuntimeError("smoke server did not start")
 
 ALICE_MSGS = [
     "I'm learning about transformer attention. What are queries, keys and values?",
@@ -23,9 +51,9 @@ ALICE_MSGS = [
     "What does multi-head attention add over a single head?",
 ]
 BOB_MSGS = [
-    "Help me understand self-attention in transformers, starting from the QKV matrices.",
-    "How do causal masks work in a decoder-only transformer?",
-    "What is a KV cache and why does it make generation faster?",
+    "Help me understand transformer attention, starting from the QKV matrices.",
+    "In transformer attention, what role does the softmax over the scores play?",
+    "Why does multi-head attention in transformers use separate projections per head?",
 ]
 
 
@@ -74,6 +102,8 @@ def wait_for_profile(user_id: str, timeout_s: int = 120) -> bool:
 
 
 def main() -> int:
+    print(f"0. Starting isolated API on :{PORT} (db: {SCRATCH_DB})")
+    start_server()
     tag = uuid.uuid4().hex[:6]
     alice_client, bob_client = make_client(), make_client()
 
