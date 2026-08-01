@@ -1,0 +1,223 @@
+"""Tutor session endpoints (B1/B2/B6): CRUD, SSE chat, transparency."""
+import json
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session as DbSession
+
+from app.api.deps import get_current_user, get_db
+from app.core.db import get_sessionmaker
+from app.core.ratelimit import limiter
+from app.models import LearningSession, Message, TopicSnapshot, User
+from app.services import tutor
+from app.services.profiles import build_user_profile
+
+router = APIRouter(tags=["sessions"])
+
+
+class SessionIn(BaseModel):
+    title: str | None = None
+    incognito: bool = False
+
+
+class SessionPatch(BaseModel):
+    title: str | None = None
+    incognito: bool | None = None
+
+
+class MessageIn(BaseModel):
+    content: str = Field(min_length=1, max_length=8000)
+
+
+def _own_session(db: DbSession, user: User, session_id: str) -> LearningSession:
+    sess = db.get(LearningSession, session_id)
+    if sess is None or sess.user_id != user.id:
+        raise HTTPException(404, "Session not found.")
+    return sess
+
+
+def _session_out(db: DbSession, sess: LearningSession) -> dict:
+    labels: list[str] = []
+    for snap in db.scalars(
+        select(TopicSnapshot).where(TopicSnapshot.session_id == sess.id)
+        .order_by(TopicSnapshot.created_at.desc()).limit(3)
+    ):
+        for t in json.loads(snap.topics):
+            if t["label"] not in labels:
+                labels.append(t["label"])
+    return {
+        "id": sess.id, "title": sess.title, "incognito": sess.incognito,
+        "topic_labels": labels[:3],
+        "last_activity_at": sess.last_activity_at, "created_at": sess.created_at,
+    }
+
+
+@router.post("/sessions", status_code=201)
+def create_session(body: SessionIn, db: DbSession = Depends(get_db),
+                   user: User = Depends(get_current_user)) -> dict:
+    limiter.check(f"sessions:{user.id}", 20, 86400)
+    sess = LearningSession(user_id=user.id, title=body.title,
+                           title_locked=bool(body.title), incognito=body.incognito)
+    db.add(sess)
+    db.commit()
+    return _session_out(db, sess)
+
+
+@router.get("/sessions")
+def list_sessions(db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> list[dict]:
+    sessions = db.scalars(
+        select(LearningSession).where(LearningSession.user_id == user.id)
+        .order_by(LearningSession.last_activity_at.desc().nulls_last(),
+                  LearningSession.created_at.desc())
+    ).all()
+    return [_session_out(db, s) for s in sessions]
+
+
+@router.get("/sessions/{session_id}")
+def get_session(session_id: str, db: DbSession = Depends(get_db),
+                user: User = Depends(get_current_user)) -> dict:
+    return _session_out(db, _own_session(db, user, session_id))
+
+
+@router.patch("/sessions/{session_id}")
+def patch_session(session_id: str, body: SessionPatch,
+                  db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> dict:
+    sess = _own_session(db, user, session_id)
+    if body.title is not None:
+        sess.title = body.title[:80]
+        sess.title_locked = True
+    if body.incognito is not None and body.incognito != sess.incognito:
+        sess.incognito = body.incognito
+        if body.incognito:
+            # Retroactive (B1): derived snapshots are deleted so the toggle is trustworthy.
+            db.execute(delete(TopicSnapshot).where(TopicSnapshot.session_id == sess.id))
+            sess.session_vector = None
+            db.commit()
+            build_user_profile(db, user.id)
+    db.commit()
+    return _session_out(db, sess)
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+def delete_session(session_id: str, db: DbSession = Depends(get_db),
+                   user: User = Depends(get_current_user)) -> None:
+    sess = _own_session(db, user, session_id)
+    db.execute(delete(TopicSnapshot).where(TopicSnapshot.session_id == sess.id))
+    db.execute(delete(Message).where(Message.session_id == sess.id))
+    db.delete(sess)
+    db.commit()
+    build_user_profile(db, user.id)
+
+
+@router.get("/sessions/{session_id}/messages")
+def list_messages(session_id: str, before: str | None = None, limit: int = 50,
+                  db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> list[dict]:
+    _own_session(db, user, session_id)
+    q = select(Message).where(Message.session_id == session_id)
+    if before:
+        q = q.where(Message.created_at < before)
+    msgs = db.scalars(q.order_by(Message.created_at.desc()).limit(min(limit, 100))).all()
+    return [
+        {"id": m.id, "role": m.role, "content": m.content,
+         "interrupted": m.interrupted, "created_at": m.created_at}
+        for m in msgs[::-1]
+    ]
+
+
+def _post_reply_work(session_id: str, user_id: str) -> None:
+    """Background after a reply: title, summary, snapshot, profile refresh."""
+    db = get_sessionmaker()()
+    try:
+        sess = db.get(LearningSession, session_id)
+        if sess is None:
+            return
+        n = db.scalar(select(func.count()).select_from(Message)
+                      .where(Message.session_id == session_id)) or 0
+        tutor.maybe_title(db, sess, n)
+        tutor.maybe_summarize(db, sess, n)
+        if tutor.snapshot_due(db, sess):
+            if tutor.snapshot_new_window(db, sess):
+                build_user_profile(db, user_id)
+    finally:
+        db.close()
+
+
+@router.post("/sessions/{session_id}/messages")
+def send_message(session_id: str, body: MessageIn, request: Request,
+                 background: BackgroundTasks,
+                 db: DbSession = Depends(get_db),
+                 user: User = Depends(get_current_user)) -> StreamingResponse:
+    limiter.check(f"chat:{user.id}", 30, 60)
+    sess = _own_session(db, user, session_id)
+    db.add(Message(session_id=sess.id, role="user", content=body.content))
+    tutor.touch(db, sess)
+
+    def event_stream():
+        parts: list[str] = []
+        interrupted = False
+        try:
+            for delta in tutor.stream_reply(db, sess):
+                parts.append(delta)
+                yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
+        except Exception as e:  # provider failure mid-stream
+            interrupted = True
+            yield f"event: error\ndata: {json.dumps({'detail': str(e)[:200]})}\n\n"
+        finally:
+            content = "".join(parts)
+            if content or interrupted:
+                db.add(Message(session_id=sess.id, role="assistant",
+                               content=content, interrupted=interrupted))
+                tutor.touch(db, sess)
+            yield f"event: done\ndata: {json.dumps({'interrupted': interrupted})}\n\n"
+
+    background.add_task(_post_reply_work, sess.id, user.id)
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.get("/me/learning")
+def my_learning(db: DbSession = Depends(get_db),
+                user: User = Depends(get_current_user)) -> dict:
+    """Transparency page (B6): what CoLearn derived, with sources."""
+    from app.models import UserProfile
+    profile = db.get(UserProfile, user.id)
+    labels = json.loads(profile.topic_labels) if profile else []
+    sources: dict[str, list[str]] = {}
+    for snap in db.scalars(select(TopicSnapshot).where(TopicSnapshot.user_id == user.id)):
+        for t in json.loads(snap.topics):
+            sources.setdefault(t["label"], [])
+            if snap.session_id not in sources[t["label"]]:
+                sources[t["label"]].append(snap.session_id)
+    for entry in labels:
+        entry["sessions"] = sources.get(entry["label"], [])
+    return {"topics": labels}
+
+
+@router.delete("/me/topics/{label:path}", status_code=204)
+def forget_topic(label: str, db: DbSession = Depends(get_db),
+                 user: User = Depends(get_current_user)) -> None:
+    """Forget (B6): remove snapshots contributing this label, rebuild profile."""
+    snaps = db.scalars(
+        select(TopicSnapshot).where(TopicSnapshot.user_id == user.id)
+    ).all()
+    touched_sessions = set()
+    for snap in snaps:
+        if any(t["label"] == label for t in json.loads(snap.topics)):
+            touched_sessions.add(snap.session_id)
+            db.delete(snap)
+    db.commit()
+    from app.services.embeddings import to_blob
+    from app.services.vectors import session_vector
+    for sid in touched_sessions:
+        sess = db.get(LearningSession, sid)
+        remaining = db.scalars(
+            select(TopicSnapshot).where(TopicSnapshot.session_id == sid)
+        ).all()
+        sv = session_vector([(s.created_at, s.embedding) for s in remaining])
+        sess.session_vector = to_blob(sv) if sv is not None else None
+    db.commit()
+    build_user_profile(db, user.id)
