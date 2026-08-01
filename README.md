@@ -11,8 +11,18 @@ Full spec: [PLAN.md](PLAN.md).
 
 - [x] **Phase 0** — snapshot pipeline + matching eval gate (p=1.00, r=0.80 on frozen corpus)
 - [x] **Phase 1** — MVP: auth, tutor chat (SSE), async matching, rooms (WS) + AI facilitator, Next.js UI
-- [ ] **Phase 2** — artifacts (notes, quizzes, resources, paths), auto-forums, graduation
-- [ ] **Phase 3** — live matching, DMs, Postgres/pgvector, scale
+- [x] **Phase 2** — artifacts (notes/quizzes/resources/paths), slash commands, graduation+invites,
+      clustering → AI-seeded communities, threads/posts, mod queue + toxicity flags, digests,
+      export/delete, admin stats
+- [x] **Phase 3** — live matching (60s loop, 2h cooldown), group matches, DMs with policy,
+      spaced-repetition review queue
+- [ ] **Deploy-time** (documented, not needed for local dev): Postgres+pgvector (swap the
+      `VectorIndex` class), Redis pub/sub for multi-process WS (swap the `Hub`), real email
+      provider (swap `services/email.send`), mobile PWA, browser extension
+
+All periodic work (facilitator ticks, live matcher, hourly async matcher +
+room archival, daily purge/digests, weekly clustering) runs inside the API
+process scheduler; `scripts/run_workers.py` triggers any of it manually in dev.
 
 ## Run it
 
