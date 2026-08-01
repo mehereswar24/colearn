@@ -9,10 +9,30 @@ Full spec: [PLAN.md](PLAN.md).
 
 ## Status
 
-- [x] **Phase 0** — snapshot pipeline + matching eval gate (synthetic corpus)
-- [ ] **Phase 1** — MVP: auth, tutor chat, async matching, rooms + AI facilitator
-- [ ] **Phase 2** — artifacts (notes, quizzes, resources, paths), auto-forums
+- [x] **Phase 0** — snapshot pipeline + matching eval gate (p=1.00, r=0.80 on frozen corpus)
+- [x] **Phase 1** — MVP: auth, tutor chat (SSE), async matching, rooms (WS) + AI facilitator, Next.js UI
+- [ ] **Phase 2** — artifacts (notes, quizzes, resources, paths), auto-forums, graduation
 - [ ] **Phase 3** — live matching, DMs, Postgres/pgvector, scale
+
+## Run it
+
+```powershell
+scripts\dev.ps1          # FastAPI :8020 + Next.js :3100
+```
+
+Open http://localhost:3100 — sign up (the email verification code is printed in
+the backend console), chat with the tutor, and check **My learning** to watch
+topics appear. Run the matcher manually in dev:
+
+```powershell
+.venv\Scripts\python scripts\run_matcher.py
+```
+
+End-to-end MVP smoke (two users → match → room, real LLM):
+
+```powershell
+.venv\Scripts\python scripts\smoke_mvp.py
+```
 
 ## Dev setup (Windows)
 
