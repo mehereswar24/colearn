@@ -99,7 +99,20 @@ def get_room(room_id: str, db: DbSession = Depends(get_db),
         "eligible_for_graduation": (room.kind == "ephemeral"
                                     and graduation_eligible(msgs)),
         "invite_code": room.invite_code if room.kind == "persistent" else None,
+        "match_id": room.match_id,
+        "my_match_feedback": _my_match_feedback(db, room, user.id),
+        "human_msg_count": sum(1 for m in msgs if m.author_id is not None),
     }
+
+
+def _my_match_feedback(db: DbSession, room: Room, user_id: str) -> str | None:
+    if not room.match_id:
+        return None
+    from app.models import MatchEvent
+    ev = db.get(MatchEvent, room.match_id)
+    if ev is None:
+        return None
+    return json.loads(ev.feedback).get(user_id)
 
 
 @router.get("/rooms/{room_id}/messages")
@@ -190,9 +203,47 @@ def revoke_invite(room_id: str, db: DbSession = Depends(get_db),
     db.commit()
 
 
+async def send_catchup_bg(room_id: str, joiner_id: str) -> None:
+    """E3 trigger 4: catch-up summary DM'd to the joiner (a notification, not
+    room noise), only for rooms with >=10 messages."""
+    db = get_sessionmaker()()
+    try:
+        room = db.get(Room, room_id)
+        if room is None:
+            return
+        n = len(db.scalars(select(RoomMessage)
+                           .where(RoomMessage.room_id == room_id)).all())
+        if n < 10:
+            return
+        summary = await asyncio.to_thread(_compose_catchup, db, room)
+        from app.models import Notification
+        db.add(Notification(user_id=joiner_id, type="room_catchup",
+                            payload=json.dumps({"room_id": room_id,
+                                                "name": room.name,
+                                                "summary": summary[:800]})))
+        db.commit()
+        await hub.send_to_user(joiner_id, {"t": "notify", "notification": {
+            "type": "room_catchup", "room_id": room_id, "summary": summary[:800]}})
+    except Exception:
+        pass
+    finally:
+        db.close()
+
+
+def _compose_catchup(db: DbSession, room: Room) -> str:
+    from app.services.llm import complete
+    transcript = facilitator.recent_transcript(db, room.id, limit=30)
+    return complete(
+        "extractor",
+        "Summarize this study-room discussion for someone who just joined, in "
+        "max 100 words: what's been covered, where the group is now, and one "
+        "way to jump in. Return only the summary.",
+        [{"role": "user", "content": transcript}], max_tokens=250)
+
+
 @router.post("/join/{code}")
-def join_by_invite(code: str, db: DbSession = Depends(get_db),
-                   user: User = Depends(get_current_user)) -> dict:
+async def join_by_invite(code: str, db: DbSession = Depends(get_db),
+                         user: User = Depends(get_current_user)) -> dict:
     room = db.scalar(select(Room).where(Room.invite_code == code))
     now = datetime.now(timezone.utc).isoformat()
     if (room is None or room.archived_at
@@ -205,6 +256,7 @@ def join_by_invite(code: str, db: DbSession = Depends(get_db),
     if db.get(RoomMember, (room.id, user.id)) is None:
         db.add(RoomMember(room_id=room.id, user_id=user.id))
         db.commit()
+        asyncio.create_task(send_catchup_bg(room.id, user.id))
     return {"room_id": room.id, "name": room.name}
 
 

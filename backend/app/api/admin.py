@@ -24,6 +24,15 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 def _report_out(db: DbSession, r: Report) -> dict:
     context = None
+    if r.subject_type == "post":
+        from app.models import Post, Thread
+        post = db.get(Post, r.subject_id)
+        if post:
+            thread = db.get(Thread, post.thread_id)
+            context = [{"id": post.id,
+                        "content": f"[{thread.title if thread else 'thread'}] "
+                                   f"{post.content}",
+                        "author_id": post.author_id, "flagged": True}]
     if r.subject_type == "room_message":
         msg = db.get(RoomMessage, r.subject_id)
         if msg:

@@ -19,7 +19,7 @@ router = APIRouter(tags=["sessions"])
 
 class SessionIn(BaseModel):
     title: str | None = None
-    incognito: bool = False
+    incognito: bool | None = None  # None -> user's incognito_default setting (A3)
 
 
 class SessionPatch(BaseModel):
@@ -58,10 +58,15 @@ def _session_out(db: DbSession, sess: LearningSession) -> dict:
 def create_session(body: SessionIn, db: DbSession = Depends(get_db),
                    user: User = Depends(get_current_user)) -> dict:
     limiter.check(f"sessions:{user.id}", 20, 86400)
+    incognito = body.incognito
+    if incognito is None:
+        incognito = bool(json.loads(user.settings or "{}").get("incognito_default"))
     sess = LearningSession(user_id=user.id, title=body.title,
-                           title_locked=bool(body.title), incognito=body.incognito)
+                           title_locked=bool(body.title), incognito=incognito)
     db.add(sess)
     db.commit()
+    from app.services.events import log
+    log(db, user.id, "session_started", incognito=incognito)
     return _session_out(db, sess)
 
 
@@ -165,6 +170,17 @@ def send_message(session_id: str, body: MessageIn, request: Request,
     db.add(Message(session_id=sess.id, role="user", content=body.content))
     tutor.touch(db, sess)
 
+    from app.services.usage import BUDGET_NOTICE, add_usage, over_budget
+    if over_budget(db, user.id):
+        # B3: friendly budget notice instead of a hard error
+        def budget_stream():
+            db.add(Message(session_id=sess.id, role="assistant",
+                           content=BUDGET_NOTICE))
+            db.commit()
+            yield f"event: delta\ndata: {json.dumps({'text': BUDGET_NOTICE})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'interrupted': False, 'budget': True})}\n\n"
+        return StreamingResponse(budget_stream(), media_type="text/event-stream")
+
     def event_stream():
         parts: list[str] = []
         interrupted = False
@@ -177,11 +193,14 @@ def send_message(session_id: str, body: MessageIn, request: Request,
             # Client disconnected: persist the partial reply, but never yield again.
             interrupted = True
             _persist_assistant(db, sess, "".join(parts), interrupted=True)
+            add_usage(db, user.id, body.content, "".join(parts))
             raise
         except Exception as e:  # provider failure mid-stream
             interrupted = True
             error_event = f"event: error\ndata: {json.dumps({'detail': str(e)[:200]})}\n\n"
-        _persist_assistant(db, sess, "".join(parts), interrupted=interrupted)
+        reply = "".join(parts)
+        _persist_assistant(db, sess, reply, interrupted=interrupted)
+        add_usage(db, user.id, body.content, reply)
         if error_event:
             yield error_event
         yield f"event: done\ndata: {json.dumps({'interrupted': interrupted})}\n\n"

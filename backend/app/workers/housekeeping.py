@@ -96,6 +96,9 @@ def send_digests(db: DbSession, cadence: str = "weekly") -> int:
         body = email_svc.compose_digest(
             user.handle, waiting, unread, topics,
             suggestions[0][0].name if suggestions else None)
+        from app.api.auth import unsubscribe_token
+        body += ("\n\nUnsubscribe: http://localhost:8020/api/v1/unsubscribe/"
+                 f"{user.id}/{unsubscribe_token(user.id)}")
         email_svc.send(user.email, "Your CoLearn week", body)
         sent += 1
     return sent

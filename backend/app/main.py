@@ -102,6 +102,7 @@ app.add_middleware(
 
 API = "/api/v1"
 app.include_router(auth.router, prefix=API)
+app.include_router(auth.me_router, prefix=API)
 app.include_router(sessions.router, prefix=API)
 app.include_router(matches.router, prefix=API)
 app.include_router(rooms.router, prefix=API)

@@ -21,6 +21,7 @@ from app.core.security import (
 from app.models import AuthSession, User, VerificationCode
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+me_router = APIRouter(tags=["me"])  # plan paths: /me/*, /unsubscribe/*
 
 DEFAULT_SETTINGS = {
     "discoverable": True,
@@ -104,9 +105,86 @@ def signup(body: SignupIn, request: Request, response: Response,
                        expires_at=session_expiry()))
     db.commit()
     _set_cookie(response, raw)
-    # Dev email transport: log the code. Swapped for email service (I2) later.
+    # Dev email transport: log the code + write an .eml via the email service.
     print(f"[dev-email] verification code for {user.email}: {code}")
+    from app.services.email import send
+    send(user.email, "Your CoLearn verification code",
+         f"Your code: {code}\nIt expires in 15 minutes.")
+    from app.services.events import log
+    log(db, user.id, "signup")
     return {"status": "check_inbox", "me": _me(user)}
+
+
+class ResendIn(BaseModel):
+    email: EmailStr
+
+
+@router.post("/resend")
+def resend_code(body: ResendIn, request: Request,
+                db: DbSession = Depends(get_db)) -> dict:
+    limiter.check(f"resend:{request.client.host}", 3, 3600)
+    user = db.scalar(select(User).where(User.email == body.email.lower()))
+    if user and not user.email_verified:
+        code = verification_code()
+        db.merge(VerificationCode(
+            user_id=user.id, code=code,
+            expires_at=(datetime.now(timezone.utc)
+                        + timedelta(minutes=15)).isoformat()))
+        db.commit()
+        print(f"[dev-email] verification code for {user.email}: {code}")
+        from app.services.email import send
+        send(user.email, "Your CoLearn verification code",
+             f"Your code: {code}\nIt expires in 15 minutes.")
+    return {"status": "check_inbox"}  # no enumeration either way
+
+
+class HandleIn(BaseModel):
+    handle: str = Field(min_length=3, max_length=24, pattern=r"^[a-z0-9-]+$")
+
+
+@me_router.patch("/me/handle")
+def change_handle(body: HandleIn, db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> dict:
+    """A2: editable once per 30 days."""
+    now = datetime.now(timezone.utc)
+    if user.handle_changed_at:
+        last = datetime.fromisoformat(user.handle_changed_at)
+        days = (now - last).total_seconds() / 86400
+        if days < 30:
+            raise HTTPException(429,
+                                f"Handle changes are limited to once every 30 days "
+                                f"({int(30 - days) + 1} days left).")
+    if body.handle != user.handle and db.scalar(
+            select(User).where(User.handle == body.handle)):
+        raise HTTPException(409, "That handle is taken.")
+    user.handle = body.handle
+    user.handle_changed_at = now.isoformat()
+    db.commit()
+    return _me(user)
+
+
+def unsubscribe_token(user_id: str) -> str:
+    import hashlib
+    import hmac as hmac_mod
+    from app.core.config import get_settings
+    return hmac_mod.new(get_settings().secret_key.encode(), user_id.encode(),
+                        hashlib.sha256).hexdigest()[:24]
+
+
+@me_router.get("/unsubscribe/{user_id}/{sig}")
+def unsubscribe(user_id: str, sig: str, db: DbSession = Depends(get_db)) -> dict:
+    """I2: works without login via signed token in the digest email."""
+    import hmac as hmac_mod
+    if not hmac_mod.compare_digest(sig, unsubscribe_token(user_id)):
+        raise HTTPException(404, "Invalid link.")
+    user = db.get(User, user_id)
+    if user:
+        settings = json.loads(user.settings or "{}")
+        settings["digest_email"] = "off"
+        user.settings = json.dumps(settings)
+        db.commit()
+    return {"status": "unsubscribed",
+            "note": "You will no longer receive digest emails."}
 
 
 @router.post("/verify")
@@ -159,7 +237,7 @@ def me(user: User = Depends(get_current_user)) -> dict:
     return _me(user)
 
 
-@router.post("/me/export")
+@me_router.post("/me/export")
 def export_data(db: DbSession = Depends(get_db),
                 user: User = Depends(get_current_user)) -> dict:
     """A4: full data export as JSON (direct download at dev scale)."""
@@ -209,7 +287,7 @@ def export_data(db: DbSession = Depends(get_db),
     return out
 
 
-@router.post("/me/delete")
+@me_router.post("/me/delete")
 def request_deletion(db: DbSession = Depends(get_db),
                      user: User = Depends(get_current_user)) -> dict:
     """A4: 7-day grace, then the purge worker hard-deletes. Matching stops now."""
@@ -227,7 +305,7 @@ def request_deletion(db: DbSession = Depends(get_db),
                                   + timedelta(days=7)).isoformat()}
 
 
-@router.post("/me/delete/cancel")
+@me_router.post("/me/delete/cancel")
 def cancel_deletion(db: DbSession = Depends(get_db),
                     user: User = Depends(get_current_user)) -> dict:
     user.delete_requested_at = None
@@ -235,7 +313,7 @@ def cancel_deletion(db: DbSession = Depends(get_db),
     return {"status": "cancelled"}
 
 
-@router.patch("/me/settings")
+@me_router.patch("/me/settings")
 def patch_settings(body: SettingsIn, db: DbSession = Depends(get_db),
                    user: User = Depends(get_current_user)) -> dict:
     if body.digest_email is not None and body.digest_email not in ("off", "daily", "weekly"):

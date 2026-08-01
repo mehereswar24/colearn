@@ -256,6 +256,14 @@ class ReviewItem(Base):
     created_at: Mapped[str] = mapped_column(default=utcnow)
 
 
+class LlmUsage(Base):
+    __tablename__ = "llm_usage"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    day: Mapped[str] = mapped_column(primary_key=True)  # YYYY-MM-DD
+    tokens: Mapped[int] = mapped_column(default=0)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 

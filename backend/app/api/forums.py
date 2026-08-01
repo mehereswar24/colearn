@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
@@ -113,8 +113,21 @@ class ThreadIn(BaseModel):
     body: str = Field(min_length=1, max_length=10000)
 
 
+def _screen_post_bg(post_id: str, content: str) -> None:
+    """H3: toxicity screening for forum content too."""
+    from app.core.db import get_sessionmaker
+    from app.services.safety import screen_and_report
+    db = get_sessionmaker()()
+    try:
+        screen_and_report(db, "post", post_id, content)
+    except Exception:
+        pass
+    finally:
+        db.close()
+
+
 @router.post("/forums/{forum_id}/threads", status_code=201)
-def create_thread(forum_id: str, body: ThreadIn,
+def create_thread(forum_id: str, body: ThreadIn, background: BackgroundTasks,
                   db: DbSession = Depends(get_db),
                   user: User = Depends(get_current_user)) -> dict:
     if db.get(ForumMember, (forum_id, user.id)) is None:
@@ -124,8 +137,10 @@ def create_thread(forum_id: str, body: ThreadIn,
     thread = Thread(forum_id=forum_id, author_id=user.id, title=body.title.strip())
     db.add(thread)
     db.flush()
-    db.add(Post(thread_id=thread.id, author_id=user.id, content=body.body))
+    first = Post(thread_id=thread.id, author_id=user.id, content=body.body)
+    db.add(first)
     db.commit()
+    background.add_task(_screen_post_bg, first.id, f"{body.title}\n{body.body}")
     return _thread_out(db, thread)
 
 
@@ -160,7 +175,8 @@ class PostIn(BaseModel):
 
 
 @router.post("/threads/{thread_id}/posts", status_code=201)
-def create_post(thread_id: str, body: PostIn, db: DbSession = Depends(get_db),
+def create_post(thread_id: str, body: PostIn, background: BackgroundTasks,
+                db: DbSession = Depends(get_db),
                 user: User = Depends(get_current_user)) -> dict:
     thread = db.get(Thread, thread_id)
     if thread is None:
@@ -194,6 +210,7 @@ def create_post(thread_id: str, body: PostIn, db: DbSession = Depends(get_db),
                                 payload=json.dumps({"thread_id": thread_id,
                                                     "title": thread.title})))
     db.commit()
+    background.add_task(_screen_post_bg, post.id, body.content)
     return _post_out(db, post)
 
 

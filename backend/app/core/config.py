@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(REPO_ROOT / ".env"), extra="ignore")
 
     database_url: str = f"sqlite:///{REPO_ROOT / 'colearn.db'}"
+    secret_key: str = "dev-secret-change-in-prod"
+    token_budget_daily: int = 200_000
 
     # LLM
     llm_provider: str = "ollama"  # ollama | claude
