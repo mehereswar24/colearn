@@ -111,8 +111,9 @@ def list_matches(status: str | None = None, db: DbSession = Depends(get_db),
     return out
 
 
-def _create_match_room(db: DbSession, ev: MatchEvent) -> Room:
-    uids = json.loads(ev.user_ids)
+def _create_match_room(db: DbSession, ev: MatchEvent,
+                       member_ids: list[str] | None = None) -> Room:
+    uids = member_ids or json.loads(ev.user_ids)
     room = Room(
         kind="ephemeral",
         topic_labels=ev.topic_overlap,
@@ -142,19 +143,40 @@ def respond(match_id: str, body: RespondIn, db: DbSession = Depends(get_db),
     ev = db.get(MatchEvent, match_id)
     if ev is None or user.id not in json.loads(ev.user_ids):
         raise HTTPException(404, "Match not found.")
-    if ev.status not in ("proposed",):
+    late_group_response = ev.status == "accepted" and ev.kind == "group"
+    if ev.status != "proposed" and not late_group_response:
         raise HTTPException(409, "Match already resolved.")
     if body.action not in ("accept", "decline"):
         raise HTTPException(422, "action must be accept|decline.")
 
     responses = json.loads(ev.responses)
+    if responses.get(user.id):
+        raise HTTPException(409, "You already responded.")
     responses[user.id] = body.action
     ev.responses = json.dumps(responses)
+    uids = json.loads(ev.user_ids)
 
-    if body.action == "decline":
+    if ev.kind == "group":
+        # D5: room opens at the 2nd accept; later acceptors join it.
+        accepted = [u for u in uids if responses.get(u) == "accept"]
+        if body.action == "accept":
+            if ev.room_id:
+                if db.get(RoomMember, (ev.room_id, user.id)) is None:
+                    db.add(RoomMember(room_id=ev.room_id, user_id=user.id))
+            elif len(accepted) >= 2:
+                ev.status = "accepted"
+                db.commit()
+                room = _create_match_room(db, ev, member_ids=accepted)
+                ev.room_id = room.id
+                for u in accepted:
+                    db.add(Notification(user_id=u, type="match_accepted",
+                                        payload=json.dumps({"match_id": ev.id,
+                                                            "room_id": room.id})))
+        elif all(responses.get(u) == "decline" for u in uids):
+            ev.status = "declined"
+    elif body.action == "decline":
         ev.status = "declined"
     else:
-        uids = json.loads(ev.user_ids)
         if all(responses.get(u) == "accept" for u in uids):
             ev.status = "accepted"
             db.commit()
@@ -213,6 +235,109 @@ def create_report(body: ReportIn, db: DbSession = Depends(get_db),
                   note=body.note[:2000]))
     db.commit()
     return {"status": "reported"}
+
+
+# --- DMs (E5) ----------------------------------------------------------------
+
+def _dm_allowed(db: DbSession, me: User, target: User) -> bool:
+    if db.get(Block, (me.id, target.id)) or db.get(Block, (target.id, me.id)):
+        return False
+    policy = json.loads(target.settings or "{}").get("dm_policy", "matches_only")
+    if policy == "nobody":
+        return False
+    has_match = any(
+        me.id in json.loads(ev.user_ids) and target.id in json.loads(ev.user_ids)
+        for ev in db.scalars(select(MatchEvent)
+                             .where(MatchEvent.status == "accepted")))
+    if policy == "matches_only":
+        return has_match
+    # room_members: shared room OR accepted match
+    my_rooms = {m.room_id for m in db.scalars(
+        select(RoomMember).where(RoomMember.user_id == me.id))}
+    their_rooms = {m.room_id for m in db.scalars(
+        select(RoomMember).where(RoomMember.user_id == target.id))}
+    return has_match or bool(my_rooms & their_rooms)
+
+
+@router.post("/users/{user_id}/dm", status_code=201)
+def open_dm(user_id: str, db: DbSession = Depends(get_db),
+            user: User = Depends(get_current_user)) -> dict:
+    target = db.get(User, user_id)
+    if target is None or target.deleted_at or user_id == user.id:
+        raise HTTPException(404, "User not found.")
+    if not _dm_allowed(db, user, target):
+        raise HTTPException(403, "This user isn't accepting DMs from you.")
+    # reuse an existing DM room between the pair
+    my_dms = [m.room_id for m in db.scalars(
+        select(RoomMember).where(RoomMember.user_id == user.id))]
+    for room in db.scalars(select(Room).where(Room.kind == "dm",
+                                              Room.id.in_(my_dms))):
+        if db.get(RoomMember, (room.id, target.id)):
+            return {"room_id": room.id, "existing": True}
+    room = Room(kind="dm", name=f"{user.handle} ↔ {target.handle}",
+                last_activity_at=datetime.now(timezone.utc).isoformat())
+    db.add(room)
+    db.flush()
+    db.add(RoomMember(room_id=room.id, user_id=user.id))
+    db.add(RoomMember(room_id=room.id, user_id=target.id))
+    db.add(Notification(user_id=target.id, type="dm_opened",
+                        payload=json.dumps({"room_id": room.id,
+                                            "from": user.handle})))
+    db.commit()
+    return {"room_id": room.id, "existing": False}
+
+
+# --- spaced repetition (G2 ext) ----------------------------------------------
+
+SM2_LITE_DAYS = [1, 3, 7, 14]
+
+
+@router.get("/me/reviews")
+def due_reviews(db: DbSession = Depends(get_db),
+                user: User = Depends(get_current_user)) -> list[dict]:
+    from app.models import ReviewItem
+    now = datetime.now(timezone.utc).isoformat()
+    items = db.scalars(
+        select(ReviewItem).where(ReviewItem.user_id == user.id,
+                                 ReviewItem.due_at <= now)
+        .order_by(ReviewItem.due_at).limit(5)).all()
+    out = []
+    for item in items:
+        q = json.loads(item.question)
+        out.append({"id": item.id, "q": q["q"], "options": q["options"],
+                    "interval_idx": item.interval_idx})
+    return out
+
+
+@router.post("/me/reviews/{item_id}/answer")
+def answer_review(item_id: str, answer_idx: int,
+                  db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> dict:
+    from datetime import timedelta
+
+    from app.models import ReviewItem
+    item = db.get(ReviewItem, item_id)
+    if item is None or item.user_id != user.id:
+        raise HTTPException(404, "Review item not found.")
+    q = json.loads(item.question)
+    correct = answer_idx == q["answer_idx"]
+    now = datetime.now(timezone.utc)
+    graduated = False
+    if correct:
+        item.interval_idx += 1
+        if item.interval_idx >= len(SM2_LITE_DAYS):
+            db.delete(item)
+            graduated = True
+        else:
+            item.due_at = (now + timedelta(
+                days=SM2_LITE_DAYS[item.interval_idx])).isoformat()
+    else:
+        item.interval_idx = 0
+        item.due_at = (now + timedelta(days=SM2_LITE_DAYS[0])).isoformat()
+    db.commit()
+    return {"correct": correct, "graduated": graduated,
+            "answer_idx": q["answer_idx"],
+            "explanation": q.get("explanation", "")}
 
 
 @router.get("/notifications")

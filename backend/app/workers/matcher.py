@@ -93,6 +93,8 @@ def run_matcher(db: DbSession, now: datetime | None = None) -> list[MatchEvent]:
             candidates.append((score, a, b, shared, parts))
 
     created: list[MatchEvent] = []
+    created += _group_matches(db, s, now, profiles, labels_by_user, blocked,
+                              existing_pairs, label_sim, proposals_today)
     for score, a, b, shared, parts in sorted(candidates, reverse=True):
         if (proposals_today.get(a, 0) >= s.match_daily_cap
                 or proposals_today.get(b, 0) >= s.match_daily_cap):
@@ -112,6 +114,79 @@ def run_matcher(db: DbSession, now: datetime | None = None) -> list[MatchEvent]:
             db.add(Notification(user_id=u, type="match_proposed",
                                 payload=json.dumps({"match_id": ev.id,
                                                     "topics": shared})))
+        created.append(ev)
+    db.commit()
+    return created
+
+
+GROUP_PAIR_COSINE = 0.75
+
+
+def find_group_cliques(sims: dict[frozenset, float],
+                       users: list[str], max_size: int = 5) -> list[list[str]]:
+    """Greedy cliques (3..max_size) where ALL pairwise cosines qualify. Pure."""
+    qualifying = {pair for pair, cos in sims.items() if cos >= GROUP_PAIR_COSINE}
+    cliques: list[list[str]] = []
+    used: set[str] = set()
+    for seed in users:
+        if seed in used:
+            continue
+        clique = [seed]
+        for candidate in users:
+            if candidate in used or candidate in clique or len(clique) >= max_size:
+                continue
+            if all(frozenset((candidate, m)) in qualifying for m in clique):
+                clique.append(candidate)
+        if len(clique) >= 3:
+            cliques.append(sorted(clique))
+            used.update(clique)
+    return cliques
+
+
+def _group_matches(db, s, now, profiles, labels_by_user, blocked,
+                   existing_pairs, label_sim,
+                   proposals_today: dict[str, int]) -> list[MatchEvent]:
+    from app.services.matching import shared_labels
+    import itertools as it
+    sims: dict[frozenset, float] = {}
+    users = sorted(profiles)
+    for a, b in it.combinations(users, 2):
+        if frozenset((a, b)) in blocked:
+            continue
+        sims[frozenset((a, b))] = float(
+            from_blob(profiles[a].interest_vector)
+            @ from_blob(profiles[b].interest_vector))
+    created = []
+    for clique in find_group_cliques(sims, users):
+        if any(_pair_key(a, b) in existing_pairs
+               for a, b in it.combinations(clique, 2)):
+            continue
+        if any(proposals_today.get(u, 0) >= s.match_daily_cap for u in clique):
+            continue
+        shared = labels_by_user[clique[0]]
+        common: list[str] = [x["label"] for x in shared]
+        for member in clique[1:]:
+            common = [l for l in common
+                      if shared_labels([{"label": l}], labels_by_user[member],
+                                       label_sim)]
+        if not common:
+            continue
+        ev = MatchEvent(kind="group", user_ids=json.dumps(clique),
+                        score=round(min(sims[frozenset(p)] for p in
+                                        map(frozenset,
+                                            it.combinations(clique, 2))), 4),
+                        topic_overlap=json.dumps(common[:5]),
+                        expires_at=(now + timedelta(hours=72)).isoformat())
+        db.add(ev)
+        db.flush()
+        for a, b in it.combinations(clique, 2):
+            existing_pairs.add(_pair_key(a, b))
+        for u in clique:
+            proposals_today[u] = proposals_today.get(u, 0) + 1
+            db.add(Notification(user_id=u, type="group_match_proposed",
+                                payload=json.dumps({"match_id": ev.id,
+                                                    "size": len(clique),
+                                                    "topics": common[:5]})))
         created.append(ev)
     db.commit()
     return created

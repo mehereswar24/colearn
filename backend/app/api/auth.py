@@ -159,6 +159,82 @@ def me(user: User = Depends(get_current_user)) -> dict:
     return _me(user)
 
 
+@router.post("/me/export")
+def export_data(db: DbSession = Depends(get_db),
+                user: User = Depends(get_current_user)) -> dict:
+    """A4: full data export as JSON (direct download at dev scale)."""
+    limiter.check(f"export:{user.id}", 1, 86400)
+    from app.models import (Artifact, LearningSession, MatchEvent, Message,
+                            RoomMessage, TopicSnapshot)
+    sessions = db.scalars(select(LearningSession)
+                          .where(LearningSession.user_id == user.id)).all()
+    out = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "account": {"email": user.email, "handle": user.handle,
+                    "created_at": user.created_at,
+                    "settings": json.loads(user.settings or "{}")},
+        "sessions": [],
+        "derived_topics": [],
+        "room_messages": [],
+        "artifacts_authored": [],
+        "matches": [],
+    }
+    for s in sessions:
+        msgs = db.scalars(select(Message).where(Message.session_id == s.id)
+                          .order_by(Message.created_at)).all()
+        out["sessions"].append({
+            "id": s.id, "title": s.title, "incognito": s.incognito,
+            "created_at": s.created_at,
+            "messages": [{"role": m.role, "content": m.content,
+                          "created_at": m.created_at} for m in msgs],
+        })
+    for snap in db.scalars(select(TopicSnapshot)
+                           .where(TopicSnapshot.user_id == user.id)):
+        out["derived_topics"].append({"session_id": snap.session_id,
+                                      "topics": json.loads(snap.topics),
+                                      "difficulty": snap.difficulty,
+                                      "created_at": snap.created_at})
+    for m in db.scalars(select(RoomMessage)
+                        .where(RoomMessage.author_id == user.id)):
+        out["room_messages"].append({"room_id": m.room_id, "content": m.content,
+                                     "created_at": m.created_at})
+    for a in db.scalars(select(Artifact).where(Artifact.created_by == user.id)):
+        out["artifacts_authored"].append({"kind": a.kind, "title": a.title,
+                                          "created_at": a.created_at})
+    for ev in db.scalars(select(MatchEvent)):
+        if user.id in json.loads(ev.user_ids):
+            out["matches"].append({"kind": ev.kind, "status": ev.status,
+                                   "topics": json.loads(ev.topic_overlap),
+                                   "created_at": ev.created_at})
+    return out
+
+
+@router.post("/me/delete")
+def request_deletion(db: DbSession = Depends(get_db),
+                     user: User = Depends(get_current_user)) -> dict:
+    """A4: 7-day grace, then the purge worker hard-deletes. Matching stops now."""
+    user.delete_requested_at = datetime.now(timezone.utc).isoformat()
+    settings = json.loads(user.settings or "{}")
+    settings["discoverable"] = False
+    user.settings = json.dumps(settings)
+    from app.models import UserProfile
+    profile = db.get(UserProfile, user.id)
+    if profile:
+        db.delete(profile)
+    db.commit()
+    return {"status": "scheduled",
+            "hard_delete_after": (datetime.now(timezone.utc)
+                                  + timedelta(days=7)).isoformat()}
+
+
+@router.post("/me/delete/cancel")
+def cancel_deletion(db: DbSession = Depends(get_db),
+                    user: User = Depends(get_current_user)) -> dict:
+    user.delete_requested_at = None
+    db.commit()
+    return {"status": "cancelled"}
+
+
 @router.patch("/me/settings")
 def patch_settings(body: SettingsIn, db: DbSession = Depends(get_db),
                    user: User = Depends(get_current_user)) -> dict:

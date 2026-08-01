@@ -33,9 +33,16 @@ def get_current_user(
     user = db.get(User, sess.user_id)
     if user is None or user.deleted_at:
         raise HTTPException(401, "Account unavailable.")
+    if user.banned:
+        raise HTTPException(403, "Account suspended.")
     sess.last_seen_at = now
     db.commit()
     return user
+
+
+def require_not_muted(user: User) -> None:
+    if user.muted_until and user.muted_until > datetime.now(timezone.utc).isoformat():
+        raise HTTPException(403, "You are temporarily muted.")
 
 
 def get_verified_user(user: User = Depends(get_current_user)) -> User:

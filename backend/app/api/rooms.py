@@ -1,8 +1,9 @@
 """Rooms REST + WebSocket endpoint (E1/E2/E3)."""
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from pydantic import BaseModel
 from fastapi import (
     APIRouter,
     Depends,
@@ -13,7 +14,8 @@ from fastapi import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
-from app.api.deps import COOKIE_NAME, get_current_user, get_db
+from app.api.deps import (COOKIE_NAME, get_current_user, get_db,
+                          require_not_muted)
 from app.core.db import get_sessionmaker
 from app.core.ratelimit import limiter
 from app.core.security import hash_token
@@ -84,12 +86,19 @@ def get_room(room_id: str, db: DbSession = Depends(get_db),
         members.append({"user_id": m.user_id,
                         "handle": mu.handle if mu else "deleted-user",
                         "role": m.role})
+    msgs = db.scalars(select(RoomMessage)
+                      .where(RoomMessage.room_id == room_id)).all()
+    my_membership = db.get(RoomMember, (room_id, user.id))
     return {
         "id": room.id, "kind": room.kind, "name": room.name,
         "description": room.description,
         "topic_labels": json.loads(room.topic_labels or "[]"),
         "members": members, "archived": room.archived_at is not None,
         "online": hub.online_in_room(room_id),
+        "my_role": my_membership.role,
+        "eligible_for_graduation": (room.kind == "ephemeral"
+                                    and graduation_eligible(msgs)),
+        "invite_code": room.invite_code if room.kind == "persistent" else None,
     }
 
 
@@ -112,6 +121,108 @@ def leave_room(room_id: str, db: DbSession = Depends(get_db),
     member = _membership(db, user.id, room_id)
     db.delete(member)
     db.commit()
+
+
+# --- graduation + invites (E4) ----------------------------------------------
+
+GRADUATION_MIN_HUMAN_MSGS = 30
+GRADUATION_MIN_USERS = 2
+GRADUATION_MIN_DAYS = 2
+MAX_ROOM_SIZE = 24
+
+
+def graduation_eligible(msgs: list[RoomMessage]) -> bool:
+    """>=30 human messages from >=2 users across >=2 distinct days (E1)."""
+    human = [m for m in msgs if m.author_id is not None]
+    if len(human) < GRADUATION_MIN_HUMAN_MSGS:
+        return False
+    if len({m.author_id for m in human}) < GRADUATION_MIN_USERS:
+        return False
+    return len({m.created_at[:10] for m in human}) >= GRADUATION_MIN_DAYS
+
+
+class GraduateIn(BaseModel):
+    name: str
+    description: str = ""
+
+
+@router.post("/rooms/{room_id}/graduate")
+def graduate(room_id: str, body: GraduateIn, db: DbSession = Depends(get_db),
+             user: User = Depends(get_current_user)) -> dict:
+    _membership(db, user.id, room_id)
+    room = db.get(Room, room_id)
+    if room.kind != "ephemeral":
+        raise HTTPException(409, "Room is already persistent.")
+    msgs = db.scalars(select(RoomMessage)
+                      .where(RoomMessage.room_id == room_id)).all()
+    if not graduation_eligible(msgs):
+        raise HTTPException(409, "Room isn't active enough to graduate yet.")
+    room.kind = "persistent"
+    room.name = body.name.strip()[:80] or room.name
+    room.description = body.description.strip()[:500]
+    db.commit()
+    return {"status": "graduated", "kind": room.kind, "name": room.name}
+
+
+@router.post("/rooms/{room_id}/invite")
+def create_invite(room_id: str, db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> dict:
+    import secrets
+    _membership(db, user.id, room_id)
+    room = db.get(Room, room_id)
+    if room.kind != "persistent":
+        raise HTTPException(409, "Only persistent rooms can be joined by invite.")
+    room.invite_code = secrets.token_urlsafe(8)
+    room.invite_expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    db.commit()
+    return {"invite_code": room.invite_code,
+            "expires_at": room.invite_expires_at}
+
+
+@router.delete("/rooms/{room_id}/invite", status_code=204)
+def revoke_invite(room_id: str, db: DbSession = Depends(get_db),
+                  user: User = Depends(get_current_user)) -> None:
+    _membership(db, user.id, room_id)
+    room = db.get(Room, room_id)
+    room.invite_code = None
+    room.invite_expires_at = None
+    db.commit()
+
+
+@router.post("/join/{code}")
+def join_by_invite(code: str, db: DbSession = Depends(get_db),
+                   user: User = Depends(get_current_user)) -> dict:
+    room = db.scalar(select(Room).where(Room.invite_code == code))
+    now = datetime.now(timezone.utc).isoformat()
+    if (room is None or room.archived_at
+            or (room.invite_expires_at and room.invite_expires_at < now)):
+        raise HTTPException(404, "Invite not found or expired.")
+    n_members = len(db.scalars(select(RoomMember)
+                               .where(RoomMember.room_id == room.id)).all())
+    if n_members >= MAX_ROOM_SIZE:
+        raise HTTPException(409, "Room is full — look for the topic forum instead.")
+    if db.get(RoomMember, (room.id, user.id)) is None:
+        db.add(RoomMember(room_id=room.id, user_id=user.id))
+        db.commit()
+    return {"room_id": room.id, "name": room.name}
+
+
+@router.delete("/rooms/{room_id}/members/{member_id}", status_code=204)
+async def remove_member(room_id: str, member_id: str,
+                        db: DbSession = Depends(get_db),
+                        user: User = Depends(get_current_user)) -> None:
+    me = _membership(db, user.id, room_id)
+    if me.role != "founder":
+        raise HTTPException(403, "Only founders can remove members.")
+    if member_id == user.id:
+        raise HTTPException(422, "Use leave instead.")
+    target = db.get(RoomMember, (room_id, member_id))
+    if target is None:
+        raise HTTPException(404, "Not a member.")
+    db.delete(target)
+    db.commit()
+    await hub.unsubscribe(member_id, [room_id])
 
 
 # --- message persistence + facilitator hook (shared by WS and REST) ----------
@@ -137,13 +248,45 @@ def persist_room_message(db: DbSession, room: Room, user: User, content: str,
     return msg
 
 
+async def screen_message_bg(msg_id: str, content: str) -> None:
+    """H3: async toxicity screen; high scores auto-report, never auto-delete."""
+    from app.services.safety import screen_and_report
+    db = get_sessionmaker()()
+    try:
+        await asyncio.to_thread(screen_and_report, db, "room_message", msg_id, content)
+    except Exception:
+        pass  # screening must never break chat
+    finally:
+        db.close()
+
+
+async def capture_urls_bg(room_id: str, content: str, author_id: str,
+                          msg_id: str) -> None:
+    """G3: auto-capture URLs posted in rooms into the resource library."""
+    from app.services.artifacts import URL_RE, scan_message_for_urls
+    if not URL_RE.search(content):
+        return
+    db = get_sessionmaker()()
+    try:
+        room = db.get(Room, room_id)
+        if room:
+            n = await asyncio.to_thread(
+                scan_message_for_urls, db, room, content, author_id, msg_id)
+            if n:
+                await hub.broadcast_room(room_id, {"t": "artifact",
+                                                   "kind": "resource"},
+                                         buffer=False)
+    finally:
+        db.close()
+
+
 async def maybe_facilitate(room_id: str) -> None:
     """Run trigger engine after a human message; speak if policy says so."""
     db = get_sessionmaker()()
     try:
         room = db.get(Room, room_id)
-        if room is None or room.archived_at:
-            return
+        if room is None or room.archived_at or room.kind == "dm":
+            return  # no facilitator in DMs (E5)
         state = facilitator.build_room_state(
             db, room, online_members=len(hub.online_in_room(room_id)))
         decision = engine.on_message(state)
@@ -165,6 +308,7 @@ async def facilitator_tick() -> None:
         cutoff = datetime.now(timezone.utc).isoformat()[:10]  # rooms active today
         rooms = db.scalars(
             select(Room).where(Room.archived_at == None,  # noqa: E711
+                               Room.kind != "dm",
                                Room.last_activity_at >= cutoff)
         ).all()
         for room in rooms:
@@ -246,6 +390,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     if not db.get(RoomMember, (rid, user.id)):
                         continue
                     try:
+                        require_not_muted(user)
                         limiter.check(f"roommsg:{user.id}:{rid}", 10, 10)
                     except HTTPException:
                         await ws.send_text(json.dumps(
@@ -262,6 +407,29 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     await hub.broadcast_room(rid, {"t": "msg",
                                                    "message": _msg_out(db, msg)})
                     asyncio.create_task(maybe_facilitate(rid))
+                    asyncio.create_task(capture_urls_bg(rid, content, user.id, msg.id))
+                    asyncio.create_task(screen_message_bg(msg.id, content))
+                elif t in ("note_lock", "note_unlock"):
+                    from app.api.artifacts import note_lock, note_unlock
+                    art_id = event.get("artifact_id")
+                    block_id = event.get("block_id")
+                    rid = event.get("room_id")
+                    if not (art_id and block_id and rid):
+                        continue
+                    if not db.get(RoomMember, (rid, user.id)):
+                        continue
+                    if t == "note_lock":
+                        if note_lock(art_id, block_id, user.id):
+                            await hub.broadcast_room(
+                                rid, {"t": "note_locked", "artifact_id": art_id,
+                                      "block_id": block_id, "user_id": user.id},
+                                buffer=False)
+                    else:
+                        note_unlock(art_id, block_id, user.id)
+                        await hub.broadcast_room(
+                            rid, {"t": "note_unlocked", "artifact_id": art_id,
+                                  "block_id": block_id, "user_id": user.id},
+                            buffer=False)
         except WebSocketDisconnect:
             pass
         finally:

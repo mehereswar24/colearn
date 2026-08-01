@@ -26,6 +26,9 @@ class User(Base):
     email_verified: Mapped[bool] = mapped_column(default=False)
     role: Mapped[str] = mapped_column(default="user")
     settings: Mapped[str] = mapped_column(Text, default="{}")
+    muted_until: Mapped[str | None] = mapped_column(default=None)
+    banned: Mapped[bool] = mapped_column(default=False)
+    delete_requested_at: Mapped[str | None] = mapped_column(default=None)
     created_at: Mapped[str] = mapped_column(default=utcnow)
     deleted_at: Mapped[str | None] = mapped_column(default=None)
 
@@ -125,6 +128,9 @@ class Room(Base):
     topic_labels: Mapped[str] = mapped_column(Text, default="[]")
     match_id: Mapped[str | None] = mapped_column(ForeignKey("match_events.id"),
                                                  unique=True, default=None)
+    forum_id: Mapped[str | None] = mapped_column(default=None)
+    invite_code: Mapped[str | None] = mapped_column(unique=True, default=None)
+    invite_expires_at: Mapped[str | None] = mapped_column(default=None)
     rolling_summary: Mapped[str | None] = mapped_column(Text, default=None)
     last_activity_at: Mapped[str | None] = mapped_column(default=None)
     archived_at: Mapped[str | None] = mapped_column(default=None)
@@ -157,6 +163,111 @@ class RoomMessage(Base):
     created_at: Mapped[str] = mapped_column(default=utcnow)
 
 
+class Forum(Base):
+    __tablename__ = "forums"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    name: Mapped[str]
+    description: Mapped[str] = mapped_column(Text, default="")
+    topic_labels: Mapped[str] = mapped_column(Text, default="[]")
+    centroid: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)
+    member_count: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class ForumMember(Base):
+    __tablename__ = "forum_members"
+
+    forum_id: Mapped[str] = mapped_column(ForeignKey("forums.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    watching: Mapped[bool] = mapped_column(default=True)
+    joined_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class Thread(Base):
+    __tablename__ = "threads"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    forum_id: Mapped[str] = mapped_column(ForeignKey("forums.id"), index=True)
+    author_id: Mapped[str | None] = mapped_column(default=None)  # None -> AI
+    title: Mapped[str]
+    pinned: Mapped[bool] = mapped_column(default=False)
+    last_post_at: Mapped[str] = mapped_column(default=utcnow)
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class Post(Base):
+    __tablename__ = "posts"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    thread_id: Mapped[str] = mapped_column(ForeignKey("threads.id"), index=True)
+    parent_post_id: Mapped[str | None] = mapped_column(default=None)  # 1-level nesting
+    author_id: Mapped[str | None] = mapped_column(default=None)  # None -> AI
+    content: Mapped[str] = mapped_column(Text)
+    edited_at: Mapped[str | None] = mapped_column(default=None)
+    reactions: Mapped[str] = mapped_column(Text, default="{}")  # {emoji: [user_ids]}
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class Artifact(Base):
+    __tablename__ = "artifacts"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    room_id: Mapped[str | None] = mapped_column(ForeignKey("rooms.id"), index=True,
+                                                default=None)
+    forum_id: Mapped[str | None] = mapped_column(default=None)
+    kind: Mapped[str]  # note|quiz|resource|path
+    title: Mapped[str | None] = mapped_column(default=None)
+    content: Mapped[str] = mapped_column(Text, default="{}")  # json, schema per kind
+    created_by: Mapped[str | None] = mapped_column(default=None)  # None -> AI
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+    updated_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class ArtifactRevision(Base):
+    __tablename__ = "artifact_revisions"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), index=True)
+    content: Mapped[str] = mapped_column(Text)
+    edited_by: Mapped[str | None] = mapped_column(default=None)
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class QuizAttempt(Base):
+    __tablename__ = "quiz_attempts"
+
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    answers: Mapped[str] = mapped_column(Text)  # json [answer_idx per question]
+    score: Mapped[float] = mapped_column(default=0.0)
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class ReviewItem(Base):
+    __tablename__ = "review_items"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    artifact_id: Mapped[str | None] = mapped_column(default=None)
+    question: Mapped[str] = mapped_column(Text)  # json {q, options, answer_idx, explanation}
+    interval_idx: Mapped[int] = mapped_column(default=0)  # index into SM2_LITE_DAYS
+    due_at: Mapped[str] = mapped_column(index=True)
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    actor_id: Mapped[str]
+    action: Mapped[str]
+    subject_type: Mapped[str]
+    subject_id: Mapped[str]
+    detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(default=utcnow)
+
+
 class Block(Base):
     __tablename__ = "blocks"
 
@@ -169,7 +280,8 @@ class Report(Base):
     __tablename__ = "reports"
 
     id: Mapped[str] = mapped_column(primary_key=True, default=uid)
-    reporter_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    reporter_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"),
+                                                    default=None)  # None -> system
     subject_type: Mapped[str]  # user|room_message|match
     subject_id: Mapped[str]
     reason: Mapped[str]
