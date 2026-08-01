@@ -10,6 +10,10 @@ type Session = {
 };
 type Msg = { id?: string; role: "user" | "assistant"; content: string; interrupted?: boolean };
 
+const PRIVATE_HINT =
+  "A private session is just you and the tutor. It is never analyzed for "
+  + "topics, never used for matching, and no one can ever join or see it.";
+
 const STARTERS = [
   "Explain transformer attention like I know basic linear algebra",
   "Help me plan how to learn FastAPI properly",
@@ -121,7 +125,13 @@ export default function Chat() {
         <aside className="sidebar">
           <div className="head">
             <h2>Sessions</h2>
-            <button className="btn sm" onClick={() => newSession()}>New</button>
+            <div className="row" style={{ gap: 6 }}>
+              <button className="btn ghost sm" title={PRIVATE_HINT}
+                onClick={() => newSession(true)}>
+                🕶 Private
+              </button>
+              <button className="btn sm" onClick={() => newSession(false)}>New</button>
+            </div>
           </div>
           {sessions.map((s) => (
             <button key={s.id} onClick={() => openSession(s)}
@@ -143,13 +153,24 @@ export default function Chat() {
           <div className="topbar">
             <div className="title">{active?.title ?? "AI Tutor"}</div>
             {active && (
-              <label className="toggle" title="Incognito sessions are never used for matching. Turning this on also deletes topics already derived from this session.">
+              <label className="toggle"
+                title={PRIVATE_HINT + " Turning this on also deletes any topics already derived from this session."}>
                 <input type="checkbox" checked={active.incognito}
                   onChange={toggleIncognito} />
-                incognito
+                private
               </label>
             )}
           </div>
+          {active?.incognito && (
+            <div className="row" style={{
+              margin: "10px 20px 0", padding: "9px 14px", borderRadius: 10,
+              background: "var(--bg-hover)", border: "1px solid var(--border-strong)",
+              fontSize: 13, color: "var(--text-dim)" }}>
+              🕶 <span><b>Private session.</b> Just you and the tutor — never
+              analyzed for topics, invisible to matching, and no one can ever
+              join or see it.</span>
+            </div>
+          )}
           <div className="msgs">
             {msgs.length === 0 && (
               <div className="empty">
