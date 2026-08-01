@@ -6,6 +6,43 @@ import { api } from "@/lib/api";
 type Topic = {
   label: string; strength: number; level: string; sessions: string[];
 };
+type ReviewCard = { id: string; q: string; options: string[] };
+
+function Reviews() {
+  const [cards, setCards] = useState<ReviewCard[]>([]);
+  const [feedback, setFeedback] = useState<string>("");
+
+  const load = () =>
+    api<ReviewCard[]>("/me/reviews").then(setCards).catch(() => {});
+  useEffect(() => { load(); }, []);
+
+  async function answer(card: ReviewCard, idx: number) {
+    const r = await api<{ correct: boolean; explanation: string; graduated: boolean }>(
+      `/me/reviews/${card.id}/answer?answer_idx=${idx}`, { method: "POST" });
+    setFeedback(r.correct
+      ? (r.graduated ? "Correct — card graduated! 🎉" : "Correct ✓")
+      : `Not quite — ${r.explanation}`);
+    setTimeout(() => setFeedback(""), 4000);
+    load();
+  }
+
+  if (cards.length === 0) return null;
+  const card = cards[0];
+  return (
+    <div className="card" style={{ marginBottom: 20, borderColor: "var(--accent)" }}>
+      <div style={{ fontSize: 13, color: "var(--accent)", fontWeight: 600, marginBottom: 8 }}>
+        REVIEW DUE · {cards.length} card{cards.length === 1 ? "" : "s"}
+      </div>
+      <div style={{ fontWeight: 600, marginBottom: 10 }}>{card.q}</div>
+      {card.options.map((opt, i) => (
+        <button key={i} className="item" onClick={() => answer(card, i)}>
+          <span style={{ fontSize: 14 }}>{opt}</span>
+        </button>
+      ))}
+      {feedback && <div className="notice" style={{ marginTop: 8 }}>{feedback}</div>}
+    </div>
+  );
+}
 
 export default function Learning() {
   const [topics, setTopics] = useState<Topic[]>([]);
@@ -29,6 +66,7 @@ export default function Learning() {
           These topic labels — never your actual chats — are all the system uses
           to match you. Forget any topic and it&apos;s gone from matching immediately.
         </p>
+        <Reviews />
         {topics.length === 0 && (
           <div className="empty">
             <div className="big">🌱</div>

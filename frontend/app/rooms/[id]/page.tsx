@@ -1,7 +1,8 @@
 "use client";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Shell from "@/components/Shell";
+import RoomTabs from "@/components/RoomTabs";
 import { api, type Me } from "@/lib/api";
 import { WsClient, type WsEvent } from "@/lib/ws";
 
@@ -9,7 +10,8 @@ type RoomDetail = {
   id: string; kind: string; name: string | null; description: string | null;
   topic_labels: string[]; archived: boolean;
   members: { user_id: string; handle: string; role: string }[];
-  online: string[];
+  online: string[]; my_role: string;
+  eligible_for_graduation: boolean; invite_code: string | null;
 };
 type RoomMsg = {
   id: string; author_id: string | null; author_handle: string | null;
@@ -18,22 +20,28 @@ type RoomMsg = {
 
 export default function RoomPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
   const [room, setRoom] = useState<RoomDetail | null>(null);
   const [msgs, setMsgs] = useState<RoomMsg[]>([]);
   const [me, setMe] = useState<Me | null>(null);
   const [input, setInput] = useState("");
   const [online, setOnline] = useState<string[]>([]);
   const [typing, setTyping] = useState<string | null>(null);
+  const [sideTab, setSideTab] = useState<"about" | "artifacts">("about");
+  const [gradName, setGradName] = useState("");
   const wsRef = useRef<WsClient | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    api<Me>("/auth/me").then(setMe).catch(() => {});
+  const loadRoom = () =>
     api<RoomDetail>(`/rooms/${id}`).then((r) => {
       setRoom(r);
       setOnline(r.online);
     }).catch(() => {});
+
+  useEffect(() => {
+    api<Me>("/auth/me").then(setMe).catch(() => {});
+    loadRoom();
     api<RoomMsg[]>(`/rooms/${id}/messages`).then(setMsgs).catch(() => {});
 
     const ws = new WsClient();
@@ -50,6 +58,8 @@ export default function RoomPage() {
         setTyping(e.handle as string);
         if (typingTimer.current) clearTimeout(typingTimer.current);
         typingTimer.current = setTimeout(() => setTyping(null), 3000);
+      } else if (e.t === "artifact") {
+        // resource auto-captured etc. — sidebar refetches on next open
       }
     });
     ws.connect();
@@ -58,6 +68,7 @@ export default function RoomPage() {
       off();
       ws.close();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   useEffect(() => {
@@ -67,8 +78,42 @@ export default function RoomPage() {
   function send() {
     const content = input.trim();
     if (!content) return;
+    if (content.startsWith("/")) {
+      const [command, ...rest] = content.slice(1).split(" ");
+      api(`/rooms/${id}/commands`, {
+        method: "POST",
+        body: JSON.stringify({ command, args: rest.join(" ") }),
+      }).catch((e) => alert(e instanceof Error ? e.message : "Command failed"));
+      setInput("");
+      return;
+    }
     wsRef.current?.sendMessage(id, content);
     setInput("");
+  }
+
+  async function graduate() {
+    const name = gradName.trim() || room?.name || "Study group";
+    await api(`/rooms/${id}/graduate`, {
+      method: "POST", body: JSON.stringify({ name, description: "" }),
+    }).catch((e) => alert(e.message));
+    loadRoom();
+  }
+
+  async function invite() {
+    const r = await api<{ invite_code: string }>(`/rooms/${id}/invite`, { method: "POST" });
+    const link = `${location.origin}/join/${r.invite_code}`;
+    await navigator.clipboard.writeText(link).catch(() => {});
+    alert(`Invite link copied:\n${link}\n(valid 7 days)`);
+    loadRoom();
+  }
+
+  async function dm(userId: string) {
+    try {
+      const r = await api<{ room_id: string }>(`/users/${userId}/dm`, { method: "POST" });
+      router.push(`/rooms/${r.room_id}`);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "DM unavailable");
+    }
   }
 
   return (
@@ -76,17 +121,35 @@ export default function RoomPage() {
       <div className="split">
         <section className="chatpane">
           <div className="topbar">
-            <div className="title">{room?.name ?? "Room"}</div>
+            <div className="title">
+              {room?.name ?? "Room"}{" "}
+              {room?.kind === "dm" && <span className="chip dim">DM</span>}
+              {room?.kind === "persistent" && <span className="chip dim">group</span>}
+            </div>
             <div className="presence">
               <span className="on">●</span> {online.length} online
             </div>
           </div>
+
+          {room?.eligible_for_graduation && (
+            <div className="notice row" style={{ margin: "10px 20px 0" }}>
+              <span className="grow">
+                This room has momentum — make it a permanent study group?
+              </span>
+              <input className="input" style={{ width: 180 }} placeholder="Group name"
+                value={gradName} onChange={(e) => setGradName(e.target.value)} />
+              <button className="btn sm" onClick={graduate}>Graduate</button>
+            </div>
+          )}
+
           <div className="msgs">
             {msgs.map((m) => {
               const mine = m.author_id === me?.id;
               return (
                 <div key={m.id}
-                  className={`msg ${m.is_ai ? "ai-room" : mine ? "user" : "assistant"}`}>
+                  className={`msg ${m.is_ai ? "ai-room" : mine ? "user" : "assistant"}`}
+                  style={m.kind === "shared_excerpt"
+                    ? { borderStyle: "dashed" } : undefined}>
                   {!mine && (
                     <div className={`who ${m.is_ai ? "ai" : ""}`}>
                       {m.is_ai ? "AI facilitator" : m.author_handle}
@@ -105,7 +168,9 @@ export default function RoomPage() {
           </div>
           <div className="composer">
             <textarea rows={1} value={input}
-              placeholder={room?.archived ? "This room is archived." : "Message the room… (@ai to ask the facilitator)"}
+              placeholder={room?.archived ? "This room is archived."
+                : room?.kind === "dm" ? "Message…"
+                : "Message… (@ai to ask · /summarize /quiz /explain /resources /path)"}
               disabled={room?.archived}
               onChange={(e) => {
                 setInput(e.target.value);
@@ -124,25 +189,50 @@ export default function RoomPage() {
           </div>
         </section>
 
-        <aside className="sidebar" style={{ borderRight: "none", borderLeft: "1px solid var(--border)" }}>
-          <div className="head"><h2>About</h2></div>
-          <div style={{ padding: "0 8px" }}>
-            <div style={{ marginBottom: 12 }}>
-              {room?.topic_labels.map((t) => <span className="chip" key={t}>{t}</span>)}
-            </div>
-            <div className="head"><h2>Members</h2></div>
-            {room?.members.map((m) => (
-              <div key={m.user_id} className="row" style={{ padding: "6px 0", fontSize: 14 }}>
-                <span style={{ color: online.includes(m.user_id) ? "var(--green)" : "var(--text-faint)" }}>●</span>
-                <span>{m.handle}</span>
-                {m.role === "founder" && <span className="chip dim">founder</span>}
-              </div>
-            ))}
-            <div className="row" style={{ padding: "6px 0", fontSize: 14 }}>
-              <span style={{ color: "var(--green)" }}>●</span>
-              <span>AI facilitator</span>
-            </div>
+        <aside className="sidebar" style={{ borderRight: "none", borderLeft: "1px solid var(--border)", width: 320 }}>
+          <div className="row" style={{ gap: 4, padding: "0 8px 12px" }}>
+            <button className={`btn sm ${sideTab === "about" ? "" : "ghost"}`}
+              onClick={() => setSideTab("about")}>Members</button>
+            {room?.kind !== "dm" && (
+              <button className={`btn sm ${sideTab === "artifacts" ? "" : "ghost"}`}
+                onClick={() => setSideTab("artifacts")}>Workspace</button>
+            )}
           </div>
+
+          {sideTab === "artifacts" && me && (
+            <RoomTabs roomId={id} meId={me.id} />
+          )}
+
+          {sideTab === "about" && (
+            <div style={{ padding: "0 8px" }}>
+              <div style={{ marginBottom: 12 }}>
+                {room?.topic_labels.map((t) => <span className="chip" key={t}>{t}</span>)}
+              </div>
+              {room?.kind === "persistent" && (
+                <button className="btn ghost sm" style={{ marginBottom: 12 }}
+                  onClick={invite}>
+                  {room.invite_code ? "Copy invite link" : "Create invite link"}
+                </button>
+              )}
+              <div className="head"><h2>Members</h2></div>
+              {room?.members.map((m) => (
+                <div key={m.user_id} className="row" style={{ padding: "6px 0", fontSize: 14 }}>
+                  <span style={{ color: online.includes(m.user_id) ? "var(--green)" : "var(--text-faint)" }}>●</span>
+                  <span className="grow">{m.handle}</span>
+                  {m.role === "founder" && <span className="chip dim">founder</span>}
+                  {m.user_id !== me?.id && room?.kind !== "dm" && (
+                    <button className="btn ghost sm" onClick={() => dm(m.user_id)}>DM</button>
+                  )}
+                </div>
+              ))}
+              {room?.kind !== "dm" && (
+                <div className="row" style={{ padding: "6px 0", fontSize: 14 }}>
+                  <span style={{ color: "var(--green)" }}>●</span>
+                  <span>AI facilitator</span>
+                </div>
+              )}
+            </div>
+          )}
         </aside>
       </div>
     </Shell>

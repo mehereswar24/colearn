@@ -8,6 +8,7 @@ const LINKS = [
   { href: "/chat", label: "Tutor" },
   { href: "/inbox", label: "Inbox" },
   { href: "/rooms", label: "Rooms" },
+  { href: "/forums", label: "Communities" },
   { href: "/learning", label: "My learning" },
   { href: "/settings", label: "Settings" },
 ];
@@ -47,6 +48,11 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             )}
           </Link>
         ))}
+        {me && (me.role === "admin" || me.role === "mod") && (
+          <Link href="/admin" className={pathname.startsWith("/admin") ? "active" : ""}>
+            Moderation
+          </Link>
+        )}
         <div className="spacer" />
         {me && (
           <div className="whoami">

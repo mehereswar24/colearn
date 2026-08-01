@@ -56,6 +56,24 @@ export default function Chat() {
     setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   }
 
+  async function shareToRoom(content: string) {
+    // G5: explicit, user-initiated — the only path tutor content reaches others
+    const rooms = await api<{ id: string; name: string | null }[]>("/rooms");
+    const open = rooms.filter((r) => !("archived" in r) || !r.archived);
+    if (open.length === 0) {
+      alert("You're not in any rooms yet — accept a match first.");
+      return;
+    }
+    const names = open.map((r, i) => `${i + 1}. ${r.name ?? "room"}`).join("\n");
+    const pick = prompt(`Share a 600-char excerpt to which room?\n${names}\n\nEnter number:`);
+    const idx = Number(pick) - 1;
+    if (!pick || Number.isNaN(idx) || !open[idx]) return;
+    await api(`/rooms/${open[idx].id}/share`, {
+      method: "POST", body: JSON.stringify({ content: content.slice(0, 600) }),
+    });
+    alert("Shared.");
+  }
+
   async function send(text?: string) {
     const content = (text ?? input).trim();
     if (!content || streaming) return;
@@ -147,6 +165,14 @@ export default function Chat() {
             {msgs.map((m, i) => (
               <div key={m.id ?? i} className={`msg ${m.role}`}>
                 {m.content || (streaming && i === msgs.length - 1 ? "…" : "")}
+                {m.role === "assistant" && m.content && !streaming && (
+                  <div style={{ marginTop: 8 }}>
+                    <button className="btn ghost sm"
+                      onClick={() => shareToRoom(m.content)}>
+                      Share to room
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
             <div ref={bottomRef} />

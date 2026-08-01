@@ -21,6 +21,25 @@ export default function Settings() {
     setTimeout(() => setSaved(false), 1500);
   }
 
+  async function exportData() {
+    const data = await api<Record<string, unknown>>("/me/export", { method: "POST" });
+    const blob = new Blob([JSON.stringify(data, null, 2)],
+      { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "colearn-export.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  async function deleteAccount() {
+    if (!confirm("Delete your account? You have 7 days to change your mind "
+                 + "by logging back in and cancelling.")) return;
+    await api("/me/delete", { method: "POST" });
+    alert("Deletion scheduled. Sorry to see you go.");
+    location.href = "/login";
+  }
+
   if (!me) return <Shell><div className="page" /></Shell>;
   const s = me.settings as Record<string, unknown>;
 
@@ -63,6 +82,27 @@ export default function Settings() {
           </div>
         </div>
         {saved && <div className="notice" style={{ marginTop: 14 }}>Saved.</div>}
+
+        <h1 style={{ fontSize: 16, margin: "28px 0 10px" }}>Your data</h1>
+        <div className="card">
+          <div className="row">
+            <div className="grow" style={{ fontSize: 14 }}>
+              Download everything CoLearn has about you as JSON.
+            </div>
+            <button className="btn ghost sm" onClick={exportData}>Export</button>
+          </div>
+        </div>
+        <div className="card">
+          <div className="row">
+            <div className="grow" style={{ fontSize: 14 }}>
+              Delete your account. 7-day grace period, then everything is
+              permanently removed. Matching stops immediately.
+            </div>
+            <button className="btn danger sm" onClick={deleteAccount}>
+              Delete account
+            </button>
+          </div>
+        </div>
       </div>
     </Shell>
   );
