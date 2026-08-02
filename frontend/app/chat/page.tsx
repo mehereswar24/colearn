@@ -29,10 +29,7 @@ function ChatInner() {
   const [active, setActive] = useState<Session | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
-  const [search, setSearch] = useState("");
   const [streaming, setStreaming] = useState(false);
-  const [renaming, setRenaming] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
   const [meta, setMeta] = useState<Meta | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -80,27 +77,6 @@ function ChatInner() {
     });
     setActive(updated);
     setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-  }
-
-  async function renameSession(s: Session) {
-    const title = renameDraft.trim();
-    setRenaming(null);
-    if (!title || title === s.title) return;
-    const updated = await api<Session>(`/sessions/${s.id}`, {
-      method: "PATCH", body: JSON.stringify({ title }),
-    });
-    setSessions((prev) => prev.map((x) => (x.id === s.id ? updated : x)));
-    if (active?.id === s.id) setActive(updated);
-  }
-
-  async function deleteSession(s: Session) {
-    if (!confirm(`Delete "${s.title ?? "this chat"}"? This also removes its derived topics.`)) return;
-    await api(`/sessions/${s.id}`, { method: "DELETE" });
-    setSessions((prev) => prev.filter((x) => x.id !== s.id));
-    if (active?.id === s.id) {
-      setActive(null);
-      setMsgs([]);
-    }
   }
 
   const [sharePick, setSharePick] = useState<{ content: string;
@@ -187,65 +163,12 @@ function ChatInner() {
     await run(active.id, null);
   }
 
-  const filtered = sessions.filter((s) =>
-    !search.trim()
-    || (s.title ?? "").toLowerCase().includes(search.toLowerCase())
-    || s.topic_labels.join(" ").toLowerCase().includes(search.toLowerCase()));
-
   const lastAssistantIdx = msgs.map((m) => m.role).lastIndexOf("assistant");
 
   return (
     <Shell>
       <div className="split">
-        <aside className="sidebar">
-          <div className="head">
-            <h2>Chats</h2>
-            <div className="row" style={{ gap: 6 }}>
-              <button className="btn ghost sm" title={PRIVATE_HINT}
-                onClick={() => newSession(true)}>
-                🕶
-              </button>
-              <button className="btn sm" onClick={() => newSession(false)}>New</button>
-            </div>
-          </div>
-          <input className="input" placeholder="Search chats…" value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ marginBottom: 10 }} />
-          {filtered.map((s) => (
-            <div key={s.id} className={`item sess ${active?.id === s.id ? "active" : ""}`}
-              onClick={() => renaming !== s.id && openSession(s)}>
-              {renaming === s.id ? (
-                <input className="input" autoFocus value={renameDraft}
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  onBlur={() => renameSession(s)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") renameSession(s);
-                    if (e.key === "Escape") setRenaming(null);
-                  }}
-                  onClick={(e) => e.stopPropagation()} />
-              ) : (
-                <>
-                  <div className="t">
-                    {s.incognito ? "🕶 " : ""}{s.title ?? "New chat"}
-                  </div>
-                  <div className="s">{s.topic_labels.join(" · ") || " "}</div>
-                  <div className="sess-actions" onClick={(e) => e.stopPropagation()}>
-                    <button title="Rename" onClick={() => {
-                      setRenaming(s.id);
-                      setRenameDraft(s.title ?? "");
-                    }}>✎</button>
-                    <button title="Delete" onClick={() => deleteSession(s)}>🗑</button>
-                  </div>
-                </>
-              )}
-            </div>
-          ))}
-          {filtered.length === 0 && (
-            <div className="empty" style={{ marginTop: 30, fontSize: 13 }}>
-              {search ? "No matching chats" : "No chats yet"}
-            </div>
-          )}
-        </aside>
+        
 
         <section className="chatpane">
           <div className="topbar">

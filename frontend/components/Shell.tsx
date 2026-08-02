@@ -73,10 +73,44 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const toastSeq = useRef(0);
 
   const [dark, setDark] = useState(false);
+  const [chatSearch, setChatSearch] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
+    try {
+      setCollapsed(localStorage.getItem("colearn-sidebar") === "collapsed");
+    } catch { /* ignore */ }
   }, []);
+
+  function toggleCollapsed() {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem("colearn-sidebar", next ? "collapsed" : "open");
+    } catch { /* ignore */ }
+  }
+
+  function refreshRecents() {
+    api<RecentSession[]>("/sessions").then((s) => setRecents(s.slice(0, 30))).catch(() => {});
+  }
+
+  async function renameRecent(s: RecentSession) {
+    const title = prompt("Rename chat", s.title ?? "");
+    if (!title?.trim()) return;
+    await api(`/sessions/${s.id}`, {
+      method: "PATCH", body: JSON.stringify({ title: title.trim() }),
+    });
+    refreshRecents();
+    router.push(`/chat?session=${s.id}`);
+  }
+
+  async function deleteRecent(s: RecentSession) {
+    if (!confirm(`Delete "${s.title ?? "this chat"}"? This also removes its derived topics.`)) return;
+    await api(`/sessions/${s.id}`, { method: "DELETE" });
+    refreshRecents();
+    router.push("/chat?new=1");
+  }
 
   function toggleTheme() {
     const next = !dark;
@@ -95,7 +129,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     api<Me>("/auth/me").then(setMe).catch(() => {});
-    api<RecentSession[]>("/sessions").then((s) => setRecents(s.slice(0, 8))).catch(() => {});
+    api<RecentSession[]>("/sessions").then((s) => setRecents(s.slice(0, 30))).catch(() => {});
     api<{ chat_model: string; local: boolean }>("/meta").then(setMeta).catch(() => {});
     const poll = () => api<Notif[]>("/notifications").then(setNotifs).catch(() => {});
     poll();
@@ -143,19 +177,43 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="shell">
-      <nav className="nav">
-        <div className="brand"><span className="mark">✳</span>co<span>learn</span></div>
+      <nav className={`nav ${collapsed ? "collapsed" : ""}`}>
+        <div className="row" style={{ gap: 0 }}>
+          <div className="brand grow">
+            <span className="mark">✳</span>
+            <span className="lbl">co<span style={{ color: "var(--accent)" }}>learn</span></span>
+          </div>
+          <button className="collapse-btn" onClick={toggleCollapsed}
+            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}>
+            {collapsed ? "⟩" : "⟨"}
+          </button>
+        </div>
 
-        <button className="newchat" onClick={() => router.push("/chat?new=1")}>
-          <span className="plus">+</span> New chat
-        </button>
+        <div className="row" style={{ gap: 4 }}>
+          <button className="newchat" style={{ marginBottom: 0 }}
+            title="New chat"
+            onClick={() => router.push("/chat?new=1")}>
+            <span className="plus">+</span> <span className="lbl">New chat</span>
+          </button>
+          <button className="btn ghost sm lbl" style={{ flexShrink: 0 }}
+            title="New private chat — never analyzed for topics, never used for matching, invisible to everyone but you."
+            onClick={async () => {
+              const s = await api<{ id: string }>("/sessions", {
+                method: "POST", body: JSON.stringify({ incognito: true }),
+              });
+              router.push(`/chat?session=${s.id}`);
+              refreshRecents();
+            }}>
+            🕶
+          </button>
+        </div>
 
         {LINKS.map((l) => (
-          <Link key={l.href} href={l.href}
+          <Link key={l.href} href={l.href} title={l.label}
             className={pathname.startsWith(l.href) ? "active" : ""}>
-            {l.icon}{l.label}
+            {l.icon}<span className="lbl">{l.label}</span>
             {l.href === "/inbox" && unread > 0 && (
-              <span className="count" style={{
+              <span className="count lbl" style={{
                 marginLeft: "auto", background: "var(--accent)", color: "#fff",
                 fontSize: 11, fontWeight: 700, padding: "1px 7px",
                 borderRadius: 999 }}>{unread}</span>
@@ -163,30 +221,47 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           </Link>
         ))}
         {me && (me.role === "admin" || me.role === "mod") && (
-          <Link href="/admin" className={pathname.startsWith("/admin") ? "active" : ""}>
-            {I.shield}Moderation
+          <Link href="/admin" title="Moderation"
+            className={pathname.startsWith("/admin") ? "active" : ""}>
+            {I.shield}<span className="lbl">Moderation</span>
           </Link>
         )}
 
-        {recents.length > 0 && (
+        {!collapsed && recents.length > 0 && (
           <>
             <div className="section">Recents</div>
-            {recents.map((s) => (
-              <button key={s.id} className="recent"
-                onClick={() => router.push(`/chat?session=${s.id}`)}>
-                {s.incognito ? "🕶 " : ""}{s.title ?? "New chat"}
-              </button>
-            ))}
+            <input className="input" placeholder="Search chats…" value={chatSearch}
+              onChange={(e) => setChatSearch(e.target.value)}
+              style={{ margin: "2px 2px 6px", width: "calc(100% - 4px)",
+                       padding: "6px 11px", fontSize: 13 }} />
+            {recents
+              .filter((s) => !chatSearch.trim()
+                || (s.title ?? "").toLowerCase().includes(chatSearch.toLowerCase()))
+              .slice(0, 12)
+              .map((s) => (
+                <div key={s.id} className="recent-row">
+                  <button className="recent"
+                    onClick={() => router.push(`/chat?session=${s.id}`)}>
+                    {s.incognito ? "🕶 " : ""}{s.title ?? "New chat"}
+                  </button>
+                  <span className="recent-actions">
+                    <button title="Rename" onClick={() => renameRecent(s)}>✎</button>
+                    <button title="Delete" onClick={() => deleteRecent(s)}>🗑</button>
+                  </span>
+                </div>
+              ))}
           </>
         )}
 
         <div className="spacer" />
-        <button className="bellbtn" onClick={toggleTheme}>
-          {dark ? "☀" : "🌙"} {dark ? "Light mode" : "Dark mode"}
+        <button className="bellbtn" onClick={toggleTheme}
+          title={dark ? "Light mode" : "Dark mode"}>
+          {dark ? "☀" : "🌙"} <span className="lbl">{dark ? "Light mode" : "Dark mode"}</span>
         </button>
         <div className="bellwrap">
-          <button className="bellbtn" onClick={() => setPanelOpen(!panelOpen)}>
-            {I.bell} Notifications
+          <button className="bellbtn" onClick={() => setPanelOpen(!panelOpen)}
+            title="Notifications">
+            {I.bell} <span className="lbl">Notifications</span>
             {unread > 0 && <span className="count">{unread}</span>}
           </button>
           {panelOpen && (
@@ -220,7 +295,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           <div className="userchip" title="Click to log out" role="button"
             onClick={logout}>
             <div className="avatar">{me.handle[0]}</div>
-            <div className="who">
+            <div className="who lbl">
               <div className="name">{me.handle}</div>
               <div className="plan">
                 {!me.email_verified
