@@ -71,6 +71,8 @@ async def lifespan(app: FastAPI):
                 if events:
                     await _notify_live_matches(events)
             elif kind == "hourly":
+                from app.workers.snapshot import sweep_pending
+                await asyncio.to_thread(sweep_pending, db)
                 await asyncio.to_thread(expire_matches, db)
                 await asyncio.to_thread(run_matcher, db)
                 await asyncio.to_thread(archive_stale_rooms, db)

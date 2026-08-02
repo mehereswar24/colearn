@@ -9,14 +9,16 @@ type Session = {
   topic_labels: string[]; last_activity_at: string | null;
 };
 type Msg = { id?: string; role: "user" | "assistant"; content: string; interrupted?: boolean };
+type Meta = { llm_provider: string; chat_model: string; local: boolean };
 
 const PRIVATE_HINT =
-  "A private session is just you and the tutor. It is never analyzed for "
+  "A private session is just you and the assistant. It is never analyzed for "
   + "topics, never used for matching, and no one can ever join or see it.";
 
 const STARTERS = [
   "Explain transformer attention like I know basic linear algebra",
-  "Help me plan how to learn FastAPI properly",
+  "Write a Python script that renames files by date",
+  "Help me draft a professional email",
   "What are eigenvalues, intuitively?",
 ];
 
@@ -25,11 +27,17 @@ export default function Chat() {
   const [active, setActive] = useState<Session | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
+  const [search, setSearch] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [meta, setMeta] = useState<Meta | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     api<Session[]>("/sessions").then(setSessions).catch(() => {});
+    api<Meta>("/meta").then(setMeta).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -61,11 +69,32 @@ export default function Chat() {
     setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   }
 
+  async function renameSession(s: Session) {
+    const title = renameDraft.trim();
+    setRenaming(null);
+    if (!title || title === s.title) return;
+    const updated = await api<Session>(`/sessions/${s.id}`, {
+      method: "PATCH", body: JSON.stringify({ title }),
+    });
+    setSessions((prev) => prev.map((x) => (x.id === s.id ? updated : x)));
+    if (active?.id === s.id) setActive(updated);
+  }
+
+  async function deleteSession(s: Session) {
+    if (!confirm(`Delete "${s.title ?? "this chat"}"? This also removes its derived topics.`)) return;
+    await api(`/sessions/${s.id}`, { method: "DELETE" });
+    setSessions((prev) => prev.filter((x) => x.id !== s.id));
+    if (active?.id === s.id) {
+      setActive(null);
+      setMsgs([]);
+    }
+  }
+
   const [sharePick, setSharePick] = useState<{ content: string;
     rooms: { id: string; name: string | null }[] } | null>(null);
 
   async function shareToRoom(content: string) {
-    // G5: explicit, user-initiated — the only path tutor content reaches others
+    // G5: explicit, user-initiated — the only path chat content reaches others
     const rooms = await api<{ id: string; name: string | null;
       archived: boolean }[]>("/rooms");
     const open = rooms.filter((r) => !r.archived);
@@ -84,20 +113,16 @@ export default function Chat() {
     setSharePick(null);
   }
 
-  async function send(text?: string) {
-    const content = (text ?? input).trim();
-    if (!content || streaming) return;
-    let sess = active;
-    if (!sess) {
-      sess = await api<Session>("/sessions", { method: "POST", body: "{}" });
-      setSessions((prev) => [sess!, ...prev]);
-      setActive(sess);
-    }
-    setInput("");
-    setMsgs((prev) => [...prev, { role: "user", content }, { role: "assistant", content: "" }]);
+  function stopStreaming() {
+    abortRef.current?.abort();
+  }
+
+  async function run(sessionId: string, content: string | null) {
     setStreaming(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
     await streamChat(
-      sess.id, content,
+      sessionId, content,
       (delta) =>
         setMsgs((prev) => {
           const next = [...prev];
@@ -116,42 +141,109 @@ export default function Chat() {
         setMsgs((prev) => [...prev.slice(0, -1),
           { role: "assistant", content: `⚠ ${detail}`, interrupted: true }]);
       },
+      controller.signal,
     );
   }
+
+  async function send(text?: string) {
+    const content = (text ?? input).trim();
+    if (!content || streaming) return;
+    let sess = active;
+    if (!sess) {
+      sess = await api<Session>("/sessions", { method: "POST", body: "{}" });
+      setSessions((prev) => [sess!, ...prev]);
+      setActive(sess);
+    }
+    setInput("");
+    setMsgs((prev) => [...prev, { role: "user", content },
+                       { role: "assistant", content: "" }]);
+    await run(sess.id, content);
+  }
+
+  async function regenerate() {
+    if (!active || streaming) return;
+    setMsgs((prev) => {
+      const next = [...prev];
+      if (next.length && next[next.length - 1].role === "assistant") {
+        next[next.length - 1] = { role: "assistant", content: "" };
+      } else {
+        next.push({ role: "assistant", content: "" });
+      }
+      return next;
+    });
+    await run(active.id, null);
+  }
+
+  const filtered = sessions.filter((s) =>
+    !search.trim()
+    || (s.title ?? "").toLowerCase().includes(search.toLowerCase())
+    || s.topic_labels.join(" ").toLowerCase().includes(search.toLowerCase()));
+
+  const lastAssistantIdx = msgs.map((m) => m.role).lastIndexOf("assistant");
 
   return (
     <Shell>
       <div className="split">
         <aside className="sidebar">
           <div className="head">
-            <h2>Sessions</h2>
+            <h2>Chats</h2>
             <div className="row" style={{ gap: 6 }}>
               <button className="btn ghost sm" title={PRIVATE_HINT}
                 onClick={() => newSession(true)}>
-                🕶 Private
+                🕶
               </button>
               <button className="btn sm" onClick={() => newSession(false)}>New</button>
             </div>
           </div>
-          {sessions.map((s) => (
-            <button key={s.id} onClick={() => openSession(s)}
-              className={`item ${active?.id === s.id ? "active" : ""}`}>
-              <div className="t">
-                {s.incognito ? "🕶 " : ""}{s.title ?? "Untitled session"}
-              </div>
-              <div className="s">{s.topic_labels.join(" · ") || "no topics yet"}</div>
-            </button>
+          <input className="input" placeholder="Search chats…" value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            style={{ marginBottom: 10 }} />
+          {filtered.map((s) => (
+            <div key={s.id} className={`item sess ${active?.id === s.id ? "active" : ""}`}
+              onClick={() => renaming !== s.id && openSession(s)}>
+              {renaming === s.id ? (
+                <input className="input" autoFocus value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => renameSession(s)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") renameSession(s);
+                    if (e.key === "Escape") setRenaming(null);
+                  }}
+                  onClick={(e) => e.stopPropagation()} />
+              ) : (
+                <>
+                  <div className="t">
+                    {s.incognito ? "🕶 " : ""}{s.title ?? "New chat"}
+                  </div>
+                  <div className="s">{s.topic_labels.join(" · ") || " "}</div>
+                  <div className="sess-actions" onClick={(e) => e.stopPropagation()}>
+                    <button title="Rename" onClick={() => {
+                      setRenaming(s.id);
+                      setRenameDraft(s.title ?? "");
+                    }}>✎</button>
+                    <button title="Delete" onClick={() => deleteSession(s)}>🗑</button>
+                  </div>
+                </>
+              )}
+            </div>
           ))}
-          {sessions.length === 0 && (
+          {filtered.length === 0 && (
             <div className="empty" style={{ marginTop: 30, fontSize: 13 }}>
-              No sessions yet
+              {search ? "No matching chats" : "No chats yet"}
             </div>
           )}
         </aside>
 
         <section className="chatpane">
           <div className="topbar">
-            <div className="title">{active?.title ?? "AI Tutor"}</div>
+            <div className="title">{active?.title ?? "Assistant"}</div>
+            {meta && (
+              <span className="chip dim" title={meta.local
+                ? "Running fully on your machine via Ollama"
+                : "Running on the Claude API"}>
+                {meta.chat_model} · {meta.local ? "local" : "cloud"}
+              </span>
+            )}
             {active && (
               <label className="toggle"
                 title={PRIVATE_HINT + " Turning this on also deletes any topics already derived from this session."}>
@@ -162,65 +254,78 @@ export default function Chat() {
             )}
           </div>
           {active?.incognito && (
-            <div className="row" style={{
-              margin: "10px 20px 0", padding: "9px 14px", borderRadius: 10,
-              background: "var(--bg-hover)", border: "1px solid var(--border-strong)",
-              fontSize: 13, color: "var(--text-dim)" }}>
-              🕶 <span><b>Private session.</b> Just you and the tutor — never
-              analyzed for topics, invisible to matching, and no one can ever
-              join or see it.</span>
+            <div className="row centered-note">
+              🕶 <span><b>Private session.</b> Never analyzed for topics,
+              invisible to matching — just you and the assistant.</span>
             </div>
           )}
           <div className="msgs">
-            {msgs.length === 0 && (
-              <div className="empty">
-                <div className="big">📚</div>
-                <p>Ask the tutor anything you&apos;re learning.</p>
-                <p style={{ fontSize: 13, marginTop: 6 }}>
-                  As you learn, CoLearn quietly figures out your topics and finds
-                  people learning the same things.
-                </p>
-                <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
-                  {STARTERS.map((s) => (
-                    <button key={s} className="btn ghost sm" onClick={() => send(s)}>
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            {msgs.map((m, i) => (
-              <div key={m.id ?? i} className={`msg ${m.role}`}>
-                {m.role === "assistant"
-                  ? (m.content
-                      ? <Markdown>{m.content}</Markdown>
-                      : (streaming && i === msgs.length - 1 ? "…" : ""))
-                  : m.content}
-                {m.role === "assistant" && m.content && !streaming && (
-                  <div style={{ marginTop: 8 }}>
-                    <button className="btn ghost sm"
-                      onClick={() => shareToRoom(m.content)}>
-                      Share to room
-                    </button>
+            <div className="chat-col">
+              {msgs.length === 0 && (
+                <div className="empty">
+                  <div className="big">✨</div>
+                  <p>Ask anything — code, writing, ideas, or something you&apos;re learning.</p>
+                  <p style={{ fontSize: 13, marginTop: 6 }}>
+                    When you&apos;re learning a topic, CoLearn quietly finds people
+                    learning it too. Everything else is just… a great assistant.
+                  </p>
+                  <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+                    {STARTERS.map((s) => (
+                      <button key={s} className="btn ghost sm" onClick={() => send(s)}>
+                        {s}
+                      </button>
+                    ))}
                   </div>
-                )}
-              </div>
-            ))}
-            <div ref={bottomRef} />
+                </div>
+              )}
+              {msgs.map((m, i) => (
+                <div key={m.id ?? i} className={`msg ${m.role}`}>
+                  {m.role === "assistant"
+                    ? (m.content
+                        ? <Markdown>{m.content}</Markdown>
+                        : (streaming && i === msgs.length - 1
+                            ? <span className="thinking">…</span> : ""))
+                    : m.content}
+                  {m.role === "assistant" && m.content
+                    && !(streaming && i === msgs.length - 1) && (
+                    <div className="msg-actions">
+                      <button onClick={() =>
+                        navigator.clipboard.writeText(m.content)}>Copy</button>
+                      {i === lastAssistantIdx && !streaming && (
+                        <button onClick={regenerate}>↻ Regenerate</button>
+                      )}
+                      <button onClick={() => shareToRoom(m.content)}>Share to room</button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div ref={bottomRef} />
+            </div>
           </div>
           <div className="composer">
-            <textarea rows={1} value={input} placeholder="Ask your tutor…"
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  send();
-                }
-              }} />
-            <button className="btn" disabled={streaming || !input.trim()}
-              onClick={() => send()}>
-              Send
-            </button>
+            <div className="chat-col row" style={{ alignItems: "flex-end", gap: 10 }}>
+              <textarea rows={1} value={input}
+                placeholder="Message the assistant…"
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = Math.min(e.target.scrollHeight, 160) + "px";
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    send();
+                  }
+                }} />
+              {streaming ? (
+                <button className="btn danger" onClick={stopStreaming}>■ Stop</button>
+              ) : (
+                <button className="btn" disabled={!input.trim()}
+                  onClick={() => send()}>
+                  Send
+                </button>
+              )}
+            </div>
           </div>
         </section>
       </div>

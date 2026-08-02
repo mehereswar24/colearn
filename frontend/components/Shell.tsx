@@ -23,7 +23,7 @@ const I = {
 };
 
 const LINKS = [
-  { href: "/chat", label: "Tutor", icon: I.chat },
+  { href: "/chat", label: "Chat", icon: I.chat },
   { href: "/inbox", label: "Inbox", icon: I.inbox },
   { href: "/rooms", label: "Rooms", icon: I.rooms },
   { href: "/forums", label: "Communities", icon: I.forums },

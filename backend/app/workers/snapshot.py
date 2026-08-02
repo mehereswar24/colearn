@@ -35,6 +35,29 @@ def window_text(win: list[Message]) -> str:
     )
 
 
+def sweep_pending(db: DbSession, active_days: int = 7) -> int:
+    """Hourly retry net (B5): sessions with enough unprocessed messages whose
+    inline snapshot attempt failed (e.g. one flaky LLM extraction) get another
+    pass, so a user who stops chatting right at the trigger still gets profiled."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import tutor
+    from app.services.profiles import build_user_profile
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=active_days)).isoformat()
+    done = 0
+    for sess in db.scalars(
+        select(LearningSession).where(
+            LearningSession.incognito == False,  # noqa: E712
+            LearningSession.last_activity_at >= cutoff,
+        )
+    ):
+        if tutor.snapshot_due(db, sess) and tutor.snapshot_new_window(db, sess):
+            build_user_profile(db, sess.user_id)
+            done += 1
+    return done
+
+
 def process_session(db: DbSession, session_id: str) -> int:
     """Derive snapshots for a session. Returns number of snapshots created.
     Incognito sessions never produce snapshots (B5)."""

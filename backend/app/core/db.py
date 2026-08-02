@@ -19,6 +19,17 @@ def get_engine():
             get_settings().database_url,
             connect_args={"check_same_thread": False},
         )
+        if _engine.dialect.name == "sqlite":
+            from sqlalchemy import event
+
+            @event.listens_for(_engine, "connect")
+            def _sqlite_pragmas(dbapi_conn, _record):
+                # WAL lets readers and one writer coexist; busy_timeout makes
+                # concurrent writers wait instead of dying "database is locked".
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA busy_timeout=15000")
+                cur.close()
     return _engine
 
 

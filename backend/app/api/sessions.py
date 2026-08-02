@@ -209,6 +209,68 @@ def send_message(session_id: str, body: MessageIn, request: Request,
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+@router.get("/meta")
+def meta(user: User = Depends(get_current_user)) -> dict:
+    """Which model/provider the assistant is running on (for the UI badge)."""
+    from app.core.config import get_settings
+    s = get_settings()
+    model = (s.claude_tutor_model if s.llm_provider == "claude"
+             else s.ollama_tutor_model)
+    return {"llm_provider": s.llm_provider, "chat_model": model,
+            "embed_model": s.embed_model,
+            "local": s.llm_provider == "ollama"}
+
+
+@router.post("/sessions/{session_id}/regenerate")
+def regenerate(session_id: str, request: Request, background: BackgroundTasks,
+               db: DbSession = Depends(get_db),
+               user: User = Depends(get_current_user)) -> StreamingResponse:
+    """Delete the trailing assistant reply and stream a fresh one."""
+    limiter.check(f"chat:{user.id}", 30, 60)
+    sess = _own_session(db, user, session_id)
+    last = db.scalar(select(Message).where(Message.session_id == sess.id)
+                     .order_by(Message.created_at.desc()).limit(1))
+    if last is None or last.role != "assistant":
+        raise HTTPException(409, "Nothing to regenerate.")
+    db.delete(last)
+    db.commit()
+
+    from app.services.usage import BUDGET_NOTICE, add_usage, over_budget
+    if over_budget(db, user.id):
+        def budget_stream():
+            db.add(Message(session_id=sess.id, role="assistant",
+                           content=BUDGET_NOTICE))
+            db.commit()
+            yield f"event: delta\ndata: {json.dumps({'text': BUDGET_NOTICE})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'interrupted': False})}\n\n"
+        return StreamingResponse(budget_stream(), media_type="text/event-stream")
+
+    def event_stream():
+        parts: list[str] = []
+        interrupted = False
+        error_event = None
+        try:
+            for delta in tutor.stream_reply(db, sess):
+                parts.append(delta)
+                yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
+        except GeneratorExit:
+            _persist_assistant(db, sess, "".join(parts), interrupted=True)
+            add_usage(db, user.id, "".join(parts))
+            raise
+        except Exception as e:
+            interrupted = True
+            error_event = f"event: error\ndata: {json.dumps({'detail': str(e)[:200]})}\n\n"
+        reply = "".join(parts)
+        _persist_assistant(db, sess, reply, interrupted=interrupted)
+        add_usage(db, user.id, reply)
+        if error_event:
+            yield error_event
+        yield f"event: done\ndata: {json.dumps({'interrupted': interrupted})}\n\n"
+
+    background.add_task(_post_reply_work, sess.id, user.id)
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
 @router.get("/me/learning")
 def my_learning(db: DbSession = Depends(get_db),
                 user: User = Depends(get_current_user)) -> dict:
