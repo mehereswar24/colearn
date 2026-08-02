@@ -72,6 +72,19 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
 
+  const [dark, setDark] = useState(false);
+
+  useEffect(() => {
+    setDark(document.documentElement.classList.contains("dark"));
+  }, []);
+
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    try { localStorage.setItem("colearn-theme", next ? "dark" : "light"); } catch { /* ignore */ }
+  }
+
   const unread = notifs.filter((n) => !n.read_at).length;
 
   function pushToast(title: string, body: string, href?: string) {
@@ -168,6 +181,9 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         )}
 
         <div className="spacer" />
+        <button className="bellbtn" onClick={toggleTheme}>
+          {dark ? "☀" : "🌙"} {dark ? "Light mode" : "Dark mode"}
+        </button>
         <div className="bellwrap">
           <button className="bellbtn" onClick={() => setPanelOpen(!panelOpen)}>
             {I.bell} Notifications

@@ -27,6 +27,46 @@
   --mono: var(--font-jbmono), ui-monospace, "Cascadia Code", Consolas, monospace;
 }
 
+/* Claude-web dark palette */
+html.dark {
+  --bg: #262624;
+  --bg-raised: #30302e;
+  --bg-sidebar: #1f1e1b;
+  --bg-hover: #393937;
+  --bg-input: #30302e;
+  --border: #3d3c38;
+  --border-strong: #4c4b45;
+  --text: #eceae2;
+  --text-dim: #b3b0a4;
+  --text-faint: #85826f;
+  --accent: #d97757;
+  --accent-2: #e08b6d;
+  --accent-soft: rgba(217, 119, 87, 0.14);
+  --accent-border: rgba(217, 119, 87, 0.4);
+  --green: #6fbf8e;
+  --green-soft: rgba(111, 191, 142, 0.1);
+  --amber: #d6a044;
+  --red: #e5726a;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 16px -8px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.4), 0 16px 48px -16px rgba(0, 0, 0, 0.6);
+}
+html.dark ::selection { background: rgba(217, 119, 87, 0.35); }
+html.dark *::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: var(--bg);
+}
+html.dark *::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); }
+html.dark .nav a.active,
+html.dark .item.active { background: #393937; }
+html.dark .userchip:hover { background: #2c2c2a; }
+html.dark .md code {
+  background: #3a3a35; border-color: #4c4b45; color: #e8c477;
+}
+html.dark .md pre { background: #1d1c1a; border-color: #3d3c38; }
+html.dark .md th { background: #30302e; }
+html.dark .btn { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35); }
+html.dark .composer { background: linear-gradient(180deg, transparent, var(--bg) 40%); }
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 html, body {

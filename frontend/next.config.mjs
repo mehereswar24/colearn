@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingRoot: import.meta.dirname,
+  devIndicators: false,
   async rewrites() {
     // BFF: proxy API to FastAPI so cookies stay same-origin (WS connects direct).
     return [
