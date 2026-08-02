@@ -193,7 +193,7 @@ export default function RoomPage() {
               const mine = m.author_id === me?.id;
               return (
                 <div key={m.id}
-                  className={`msg ${m.is_ai ? "ai-room" : mine ? "user" : "assistant"}`}
+                  className={`msg ${m.is_ai ? "ai-room" : mine ? "user" : "peer"}`}
                   style={m.kind === "shared_excerpt"
                     ? { borderStyle: "dashed" } : undefined}>
                   {!mine && (

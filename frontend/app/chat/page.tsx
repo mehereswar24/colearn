@@ -262,14 +262,15 @@ export default function Chat() {
           <div className="msgs">
             <div className="chat-col">
               {msgs.length === 0 && (
-                <div className="empty">
-                  <div className="big">✨</div>
-                  <p>Ask anything — code, writing, ideas, or something you&apos;re learning.</p>
-                  <p style={{ fontSize: 13, marginTop: 6 }}>
-                    When you&apos;re learning a topic, CoLearn quietly finds people
-                    learning it too. Everything else is just… a great assistant.
+                <div className="empty" style={{ marginTop: "18vh" }}>
+                  <div className="greeting">
+                    <span className="star">✳</span>How can I help you today?
+                  </div>
+                  <p style={{ fontSize: 13.5, marginTop: 4 }}>
+                    Code, writing, ideas — anything. When you&apos;re learning a
+                    topic, CoLearn quietly finds people learning it too.
                   </p>
-                  <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+                  <div style={{ marginTop: 26, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
                     {STARTERS.map((s) => (
                       <button key={s} className="btn ghost sm" onClick={() => send(s)}>
                         {s}
