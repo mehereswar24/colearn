@@ -4,7 +4,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 
 $backend = Start-Process -PassThru -NoNewWindow -WorkingDirectory (Join-Path $repo "backend") `
   -FilePath (Join-Path $repo ".venv\Scripts\python.exe") `
-  -ArgumentList "-m", "uvicorn", "app.main:app", "--port", "8020", "--reload"
+  -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8020", "--reload"
 
 $frontend = Start-Process -PassThru -NoNewWindow -WorkingDirectory (Join-Path $repo "frontend") `
   -FilePath "npm.cmd" -ArgumentList "run", "dev"

@@ -9,7 +9,14 @@ export type WsEvent = {
 
 type Listener = (e: WsEvent) => void;
 
-const WS_URL = "ws://localhost:8020/api/v1/ws";
+// Same host the page was loaded from, so remote visitors connect back to the
+// right machine. Override with NEXT_PUBLIC_WS_URL when deploying behind a
+// tunnel/reverse proxy (e.g. wss://api.example.com/api/v1/ws).
+const WS_URL =
+  process.env.NEXT_PUBLIC_WS_URL
+  ?? (typeof window !== "undefined"
+    ? `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.hostname}:8020/api/v1/ws`
+    : "ws://localhost:8020/api/v1/ws");
 
 export class WsClient {
   private ws: WebSocket | null = null;
