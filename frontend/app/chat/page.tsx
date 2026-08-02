@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useRef, useState } from "react";
 import Markdown from "@/components/Markdown";
 import Shell from "@/components/Shell";
 import { api, streamChat } from "@/lib/api";
@@ -22,7 +23,8 @@ const STARTERS = [
   "What are eigenvalues, intuitively?",
 ];
 
-export default function Chat() {
+function ChatInner() {
+  const params = useSearchParams();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [active, setActive] = useState<Session | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
@@ -36,9 +38,20 @@ export default function Chat() {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    api<Session[]>("/sessions").then(setSessions).catch(() => {});
+    api<Session[]>("/sessions").then((list) => {
+      setSessions(list);
+      const sid = params.get("session");
+      if (sid) {
+        const s = list.find((x) => x.id === sid);
+        if (s) openSession(s);
+      } else if (params.get("new")) {
+        setActive(null);
+        setMsgs([]);
+      }
+    }).catch(() => {});
     api<Meta>("/meta").then(setMeta).catch(() => {});
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -348,4 +361,8 @@ export default function Chat() {
       )}
     </Shell>
   );
+}
+
+export default function Chat() {
+  return <Suspense><ChatInner /></Suspense>;
 }

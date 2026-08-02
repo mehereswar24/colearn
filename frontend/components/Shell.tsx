@@ -59,11 +59,15 @@ function notifText(n: Notif): { title: string; body: string; href: string } {
   }
 }
 
+type RecentSession = { id: string; title: string | null; incognito: boolean };
+
 export default function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [me, setMe] = useState<Me | null>(null);
   const [notifs, setNotifs] = useState<Notif[]>([]);
+  const [recents, setRecents] = useState<RecentSession[]>([]);
+  const [meta, setMeta] = useState<{ chat_model: string; local: boolean } | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -78,6 +82,8 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     api<Me>("/auth/me").then(setMe).catch(() => {});
+    api<RecentSession[]>("/sessions").then((s) => setRecents(s.slice(0, 8))).catch(() => {});
+    api<{ chat_model: string; local: boolean }>("/meta").then(setMeta).catch(() => {});
     const poll = () => api<Notif[]>("/notifications").then(setNotifs).catch(() => {});
     poll();
     const iv = setInterval(poll, 30000);
@@ -125,11 +131,22 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="shell">
       <nav className="nav">
-        <div className="brand">co<span>learn</span></div>
+        <div className="brand"><span className="mark">✳</span>co<span>learn</span></div>
+
+        <button className="newchat" onClick={() => router.push("/chat?new=1")}>
+          <span className="plus">+</span> New chat
+        </button>
+
         {LINKS.map((l) => (
           <Link key={l.href} href={l.href}
             className={pathname.startsWith(l.href) ? "active" : ""}>
             {l.icon}{l.label}
+            {l.href === "/inbox" && unread > 0 && (
+              <span className="count" style={{
+                marginLeft: "auto", background: "var(--accent)", color: "#fff",
+                fontSize: 11, fontWeight: 700, padding: "1px 7px",
+                borderRadius: 999 }}>{unread}</span>
+            )}
           </Link>
         ))}
         {me && (me.role === "admin" || me.role === "mod") && (
@@ -137,6 +154,19 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             {I.shield}Moderation
           </Link>
         )}
+
+        {recents.length > 0 && (
+          <>
+            <div className="section">Recents</div>
+            {recents.map((s) => (
+              <button key={s.id} className="recent"
+                onClick={() => router.push(`/chat?session=${s.id}`)}>
+                {s.incognito ? "🕶 " : ""}{s.title ?? "New chat"}
+              </button>
+            ))}
+          </>
+        )}
+
         <div className="spacer" />
         <div className="bellwrap">
           <button className="bellbtn" onClick={() => setPanelOpen(!panelOpen)}>
@@ -171,16 +201,20 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           )}
         </div>
         {me && (
-          <div className="whoami">
-            <div style={{ color: "var(--text-dim)", fontWeight: 600 }}>{me.handle}</div>
-            {!me.email_verified && (
-              <div style={{ color: "var(--amber)", marginTop: 4 }}>
-                unverified — matching off
+          <div className="userchip" title="Click to log out" role="button"
+            onClick={logout}>
+            <div className="avatar">{me.handle[0]}</div>
+            <div className="who">
+              <div className="name">{me.handle}</div>
+              <div className="plan">
+                {!me.email_verified
+                  ? "unverified — matching off"
+                  : meta
+                    ? `${meta.chat_model} · ${meta.local ? "local" : "cloud"}`
+                    : "CoLearn"}
               </div>
-            )}
-            <button className="btn ghost sm" style={{ marginTop: 10 }} onClick={logout}>
-              Log out
-            </button>
+            </div>
+            <span style={{ color: "var(--text-faint)", fontSize: 12 }}>⏻</span>
           </div>
         )}
       </nav>
