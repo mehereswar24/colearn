@@ -164,6 +164,10 @@ def build_room_state(db: DbSession, room: Room, online_members: int,
     ).all()
     human = [m for m in msgs if m.author_id is not None]
     ai = [m for m in msgs if m.author_id is None]
+    # The automated welcome intro doesn't count toward the talkativeness cap —
+    # otherwise a young room's first question goes unanswered.
+    if msgs and msgs[0].author_id is None:
+        ai = ai[1:]
 
     def ts(m: RoomMessage) -> datetime:
         dt = datetime.fromisoformat(m.created_at)

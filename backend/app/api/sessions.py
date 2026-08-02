@@ -142,6 +142,28 @@ def _persist_assistant(db: DbSession, sess: LearningSession, content: str,
         tutor.touch(db, sess)
 
 
+def _persist_partial(session_id: str, user_id: str, *texts: str) -> None:
+    """Client disconnected mid-stream: the request-scoped session may already be
+    torn down, so persist the partial reply on a fresh one."""
+    from app.services.usage import add_usage
+    fresh = get_sessionmaker()()
+    try:
+        content = texts[-1] if texts else ""
+        if content:
+            fresh.add(Message(session_id=session_id, role="assistant",
+                              content=content, interrupted=True))
+        sess = fresh.get(LearningSession, session_id)
+        if sess:
+            from datetime import datetime, timezone
+            sess.last_activity_at = datetime.now(timezone.utc).isoformat()
+        fresh.commit()
+        add_usage(fresh, user_id, *texts)
+    except Exception:
+        fresh.rollback()
+    finally:
+        fresh.close()
+
+
 def _post_reply_work(session_id: str, user_id: str) -> None:
     """Background after a reply: title, summary, snapshot, profile refresh."""
     db = get_sessionmaker()()
@@ -190,10 +212,8 @@ def send_message(session_id: str, body: MessageIn, request: Request,
                 parts.append(delta)
                 yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
         except GeneratorExit:
-            # Client disconnected: persist the partial reply, but never yield again.
-            interrupted = True
-            _persist_assistant(db, sess, "".join(parts), interrupted=True)
-            add_usage(db, user.id, body.content, "".join(parts))
+            # Client disconnected: persist on a fresh session, never yield again.
+            _persist_partial(sess.id, user.id, body.content, "".join(parts))
             raise
         except Exception as e:  # provider failure mid-stream
             interrupted = True
@@ -254,8 +274,7 @@ def regenerate(session_id: str, request: Request, background: BackgroundTasks,
                 parts.append(delta)
                 yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
         except GeneratorExit:
-            _persist_assistant(db, sess, "".join(parts), interrupted=True)
-            add_usage(db, user.id, "".join(parts))
+            _persist_partial(sess.id, user.id, "".join(parts))
             raise
         except Exception as e:
             interrupted = True
