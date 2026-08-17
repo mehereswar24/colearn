@@ -34,7 +34,7 @@ def client(db, monkeypatch):
     from app.core.ratelimit import limiter
     from app.services import facilitator, tutor
 
-    limiter._hits.clear()
+    limiter.reset()
 
     monkeypatch.setattr(tutor, "stream_reply",
                         lambda _db, _s: iter(["Hello ", "student!"]))
@@ -52,6 +52,17 @@ def client(db, monkeypatch):
 
 
 def make_user(client, email="a@example.com", password="hunter2secret"):
+    """Create an account and return an authenticated session.
+
+    Signup deliberately returns no session and no `me` payload — doing so was
+    an account-enumeration oracle, since the response shape differed for an
+    email that already existed. So the helper logs in afterwards, which is
+    also what the real client does.
+    """
     r = client.post("/api/v1/auth/signup", json={"email": email, "password": password})
     assert r.status_code == 201, r.text
+    assert "me" not in r.json(), "signup must not leak an account payload"
+
+    r = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    assert r.status_code == 200, r.text
     return r.json()

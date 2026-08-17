@@ -20,6 +20,17 @@ export default function Signup() {
         method: "POST",
         body: JSON.stringify({ email, password }),
       });
+      // Signup deliberately returns no session cookie: it answers identically
+      // for a new and an already-registered address, so it cannot be used to
+      // enumerate accounts. The session therefore comes from an explicit
+      // login. Raw fetch, not api(): a failure here means the address was
+      // already taken, and api() would bounce to /login and say so.
+      await fetch("/api/v1/auth/login", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      }).catch(() => {});
       router.push(`/verify?email=${encodeURIComponent(email)}`);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : "Signup failed");

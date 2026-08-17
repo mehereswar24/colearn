@@ -77,15 +77,28 @@ def db_session():
 
 
 def make_user(c: httpx.Client, email: str) -> dict:
+    """Real signup flow: signup -> verify -> login.
+
+    Signup returns no session and no identity payload on purpose (an existing
+    address and a new one must look identical), so the session comes from an
+    explicit login — the same path the web client takes.
+    """
     r = c.post("/auth/signup", json={"email": email, "password": "smoketest123"})
     assert r.status_code == 201, r.text
-    me = r.json()["me"]
-    from app.models import VerificationCode
+
+    from sqlalchemy import select
+
+    from app.models import User, VerificationCode
     db = db_session()
-    code = db.get(VerificationCode, me["id"]).code
+    user = db.scalar(select(User).where(User.email == email.lower()))
+    assert user is not None, f"signup did not create {email}"
+    code = db.get(VerificationCode, user.id).code
     db.close()
+
     c.post("/auth/verify", json={"email": email, "code": code}).raise_for_status()
-    return me
+    r = c.post("/auth/login", json={"email": email, "password": "smoketest123"})
+    r.raise_for_status()
+    return r.json()["me"]
 
 
 def chat(c: httpx.Client, msgs: list[str], session_id: str | None = None) -> str:

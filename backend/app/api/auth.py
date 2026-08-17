@@ -1,6 +1,7 @@
 """Auth endpoints (A1–A3): signup, verify, login, logout, me, settings."""
 import json
 from datetime import datetime, timedelta, timezone
+from hmac import compare_digest
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr, Field
@@ -8,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
 from app.api.deps import COOKIE_NAME, get_current_user, get_db
+from app.core.config import get_settings
 from app.core.ratelimit import limiter
 from app.core.security import (
     generate_handle,
@@ -58,9 +60,12 @@ class SettingsIn(BaseModel):
 
 
 def _set_cookie(response: Response, raw_token: str) -> None:
+    # Secure defaults on, relaxed only when COOKIE_SECURE is explicitly
+    # disabled for local http development. Hardcoding secure=False made
+    # cookie safety depend on a proxy rewrite the repo does not contain.
     response.set_cookie(
         COOKIE_NAME, raw_token, httponly=True, samesite="lax",
-        secure=False,  # BFF/proxy sets Secure in production
+        secure=get_settings().cookie_secure,
         max_age=30 * 86400, path="/",
     )
 
@@ -79,10 +84,17 @@ def _me(user: User) -> dict:
 @router.post("/signup", status_code=201)
 def signup(body: SignupIn, request: Request, response: Response,
            db: DbSession = Depends(get_db)) -> dict:
+    """Signup never reveals whether an email is already registered.
+
+    The previous version returned {"status": "check_inbox"} for an existing
+    address but {"status": "check_inbox", "me": {...}} plus a Set-Cookie for a
+    new one — so the response shape was itself the enumeration oracle the
+    comment claimed to remove. Both branches now return an identical body and
+    set no cookie; the client calls /auth/login to obtain a session.
+    """
     limiter.check(f"signup:{request.client.host}", 10, 3600)
     existing = db.scalar(select(User).where(User.email == body.email.lower()))
     if existing:
-        # No account enumeration: act as if it worked.
         return {"status": "check_inbox"}
     handle = generate_handle()
     while db.scalar(select(User).where(User.handle == handle)):
@@ -100,11 +112,7 @@ def signup(body: SignupIn, request: Request, response: Response,
         user_id=user.id, code=code,
         expires_at=(datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
     ))
-    raw, token_hash = new_session_token()
-    db.add(AuthSession(token_hash=token_hash, user_id=user.id,
-                       expires_at=session_expiry()))
     db.commit()
-    _set_cookie(response, raw)
     # Dev email transport: log the code + write an .eml via the email service.
     print(f"[dev-email] verification code for {user.email}: {code}")
     from app.services.email import send
@@ -112,7 +120,7 @@ def signup(body: SignupIn, request: Request, response: Response,
          f"Your code: {code}\nIt expires in 15 minutes.")
     from app.services.events import log
     log(db, user.id, "signup")
-    return {"status": "check_inbox", "me": _me(user)}
+    return {"status": "check_inbox"}
 
 
 class ResendIn(BaseModel):
@@ -126,8 +134,9 @@ def resend_code(body: ResendIn, request: Request,
     user = db.scalar(select(User).where(User.email == body.email.lower()))
     if user and not user.email_verified:
         code = verification_code()
+        # A fresh code resets the attempt counter along with it.
         db.merge(VerificationCode(
-            user_id=user.id, code=code,
+            user_id=user.id, code=code, attempts=0,
             expires_at=(datetime.now(timezone.utc)
                         + timedelta(minutes=15)).isoformat()))
         db.commit()
@@ -189,14 +198,34 @@ def unsubscribe(user_id: str, sig: str, db: DbSession = Depends(get_db)) -> dict
 
 @router.post("/verify")
 def verify(body: VerifyIn, request: Request, db: DbSession = Depends(get_db)) -> dict:
+    """Per-IP limit plus a per-account attempt counter.
+
+    The IP limit only shapes traffic; without an account-scoped counter a
+    6-digit code stayed brute-forceable by rotating source addresses.
+    """
     limiter.check(f"verify:{request.client.host}", 10, 900)
+    max_attempts = get_settings().verification_max_attempts
+
     user = db.scalar(select(User).where(User.email == body.email.lower()))
     if not user:
         raise HTTPException(400, "Invalid code.")
+
     vc = db.get(VerificationCode, user.id)
     now = datetime.now(timezone.utc).isoformat()
-    if not vc or vc.code != body.code or vc.expires_at < now:
+    if not vc or vc.expires_at < now:
         raise HTTPException(400, "Invalid code.")
+
+    if not compare_digest(vc.code, body.code):
+        vc.attempts = (vc.attempts or 0) + 1
+        burned = vc.attempts >= max_attempts
+        if burned:
+            db.delete(vc)
+        db.commit()
+        if burned:
+            raise HTTPException(
+                429, "Too many incorrect codes. Request a new one.")
+        raise HTTPException(400, "Invalid code.")
+
     user.email_verified = True
     db.delete(vc)
     db.commit()
@@ -279,8 +308,13 @@ def export_data(db: DbSession = Depends(get_db),
     for a in db.scalars(select(Artifact).where(Artifact.created_by == user.id)):
         out["artifacts_authored"].append({"kind": a.kind, "title": a.title,
                                           "created_at": a.created_at})
-    for ev in db.scalars(select(MatchEvent)):
-        if user.id in json.loads(ev.user_ids):
+    # Filter in SQL rather than loading every MatchEvent on the platform and
+    # testing membership in Python — that cost grew with total activity, not
+    # with this user's data. user_ids is a JSON array of ids, so match on the
+    # quoted id to avoid partial-id collisions.
+    needle = f'%"{user.id}"%'
+    for ev in db.scalars(select(MatchEvent).where(MatchEvent.user_ids.like(needle))):
+        if user.id in json.loads(ev.user_ids):   # exact check after the coarse filter
             out["matches"].append({"kind": ev.kind, "status": ev.status,
                                    "topics": json.loads(ev.topic_overlap),
                                    "created_at": ev.created_at})

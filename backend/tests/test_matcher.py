@@ -102,3 +102,69 @@ def test_expiry(db):
     assert matcher.expire_matches(db, NOW) == 1
     ev = db.query(MatchEvent).first()
     assert ev.status == "expired"
+
+
+# ── clock injection ──────────────────────────────────────────────────────────
+# `_eligible_users` used to read wall-clock time while run_matcher took a `now`
+# argument. Every test above pins NOW, so once real time drifted more than 7
+# days past it the eligibility filter excluded everyone and the matcher returned
+# [] unconditionally. The negative tests kept passing (they assert == []), so
+# only the two positive tests failed — the suite looked 5/7 healthy while the
+# matcher was doing nothing at all.
+
+def _mk_user_at(db, uid, vec, labels, last_activity):
+    db.add(User(id=uid, email=f"{uid}@x.com", handle=f"h-{uid}",
+                email_verified=True, settings=json.dumps({"discoverable": True})))
+    db.add(LearningSession(id=f"{uid}-s", user_id=uid,
+                           last_activity_at=last_activity))
+    db.add(UserProfile(user_id=uid, interest_vector=to_blob(vec),
+                       topic_labels=json.dumps(labels)))
+    db.commit()
+
+
+def test_eligibility_window_is_relative_to_injected_now(db):
+    """Activity is judged against `now`, not wall time."""
+    from datetime import timedelta
+    inside = (NOW - timedelta(days=3)).isoformat()
+    _mk_user_at(db, "a", _vec(0), LABELS_RAG, inside)
+    _mk_user_at(db, "b", _vec(0), LABELS_RAG, inside)
+    assert len(matcher.run_matcher(db, NOW)) == 1
+
+
+def test_users_inactive_relative_to_now_are_excluded(db):
+    from datetime import timedelta
+    stale = (NOW - timedelta(days=matcher.ACTIVE_WINDOW_DAYS + 1)).isoformat()
+    _mk_user_at(db, "a", _vec(0), LABELS_RAG, stale)
+    _mk_user_at(db, "b", _vec(0), LABELS_RAG, stale)
+    assert matcher.run_matcher(db, NOW) == []
+
+
+def test_matcher_does_not_depend_on_wall_clock(db):
+    """A window far in the past still matches when `now` sits inside it.
+
+    This is the assertion whose absence let the bug ship: with a wall-clock
+    read, any fixed historical `now` yields zero eligible users.
+    """
+    from datetime import datetime as _dt
+    from datetime import timezone as _tz
+    long_ago = _dt(2021, 3, 4, 9, 0, 0, tzinfo=_tz.utc)
+    _mk_user_at(db, "a", _vec(0), LABELS_RAG, long_ago.isoformat())
+    _mk_user_at(db, "b", _vec(0), LABELS_RAG, long_ago.isoformat())
+    created = matcher.run_matcher(db, long_ago)
+    assert len(created) == 1
+    assert json.loads(created[0].user_ids) == ["a", "b"]
+
+
+def test_negative_cases_are_not_passing_vacuously(db):
+    """Guard for the shape of failure that hid the clock bug.
+
+    test_blocked_pair / test_undiscoverable / test_label_overlap all assert
+    == [], so they pass whenever the matcher is broken. This pins the positive
+    baseline they are implicitly measured against.
+    """
+    _mk_user(db, "a", _vec(0), LABELS_RAG)
+    _mk_user(db, "b", _vec(0), LABELS_RAG)
+    assert len(matcher.run_matcher(db, NOW)) == 1, (
+        "baseline pair must match; if this fails the == [] assertions in the "
+        "other tests prove nothing"
+    )

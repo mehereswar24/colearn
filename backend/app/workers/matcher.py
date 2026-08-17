@@ -27,9 +27,19 @@ def _pair_key(a: str, b: str) -> str:
     return json.dumps(sorted([a, b]))
 
 
-def _eligible_users(db: DbSession) -> dict[str, UserProfile]:
-    """Verified + discoverable + active in the last 7 days, with a profile."""
-    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+ACTIVE_WINDOW_DAYS = 7
+
+
+def _eligible_users(db: DbSession, now: datetime) -> dict[str, UserProfile]:
+    """Verified + discoverable + active in the last 7 days, with a profile.
+
+    `now` must be the caller's clock, not wall-clock time. Reading
+    datetime.now() here made run_matcher() ignore its own `now` argument, so a
+    caller replaying a historical window silently got zero eligible users — and
+    the worker's tests, which pin a fixed NOW, started returning [] as soon as
+    real time drifted more than 7 days past that date.
+    """
+    week_ago = (now - timedelta(days=ACTIVE_WINDOW_DAYS)).isoformat()
     out: dict[str, UserProfile] = {}
     for user in db.scalars(select(User).where(User.email_verified == True,  # noqa: E712
                                               User.deleted_at == None)):  # noqa: E711
@@ -55,7 +65,7 @@ def run_matcher(db: DbSession, now: datetime | None = None) -> list[MatchEvent]:
     now = now or datetime.now(timezone.utc)
     today = now.date().isoformat()
 
-    profiles = _eligible_users(db)
+    profiles = _eligible_users(db, now)
     if len(profiles) < 2:
         return []
 

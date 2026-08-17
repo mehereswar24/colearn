@@ -62,17 +62,32 @@ def make_client() -> httpx.Client:
 
 
 def signup_and_verify(client: httpx.Client, email: str) -> dict:
+    """Real signup flow: signup -> verify -> login.
+
+    Signup deliberately returns no session and no identity payload — an
+    existing address and a new one must be indistinguishable, or the response
+    itself tells an attacker which emails have accounts. So the session comes
+    from an explicit login, exactly as the web client does it.
+    """
     r = client.post("/auth/signup", json={"email": email, "password": "smoketest123"})
     r.raise_for_status()
-    me = r.json()["me"]
+
     # dev shortcut: read the verification code straight from the DB
+    from sqlalchemy import select
+
     from app.core.db import db_session
-    from app.models import VerificationCode
+    from app.models import User, VerificationCode
     db = db_session()
-    code = db.get(VerificationCode, me["id"]).code
+    user = db.scalar(select(User).where(User.email == email.lower()))
+    assert user is not None, f"signup did not create {email}"
+    code = db.get(VerificationCode, user.id).code
     db.close()
+
     client.post("/auth/verify", json={"email": email, "code": code}).raise_for_status()
-    return me
+    r = client.post("/auth/login",
+                    json={"email": email, "password": "smoketest123"})
+    r.raise_for_status()
+    return r.json()["me"]
 
 
 def chat(client: httpx.Client, messages: list[str]) -> str:

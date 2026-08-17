@@ -2,6 +2,7 @@
 (port 8020: 8000 and 8010 are taken by other local projects)."""
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 
@@ -12,7 +13,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import admin, artifacts, auth, forums, matches, rooms, sessions
 from app.core.config import get_settings
 from app.core.db import create_all, get_engine, get_sessionmaker
+from app.core.ratelimit import warn_if_multiprocess
 from app.core.ws import hub
+
+log = logging.getLogger("colearn")
+
+# Consecutive failures per background job, surfaced in /healthz. A job that
+# fails forever used to be completely invisible.
+job_failures: dict[str, int] = {}
 
 FACILITATOR_TICK_SECS = 30
 LIVE_MATCH_TICK_SECS = 60
@@ -32,6 +40,7 @@ async def _notify_live_matches(events) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_all()
+    warn_if_multiprocess()
     # First interval elapses before each job's first run (no burst at startup;
     # dev uses the manual scripts/run_*.py equivalents).
     start = time.monotonic()
@@ -43,8 +52,12 @@ async def lifespan(app: FastAPI):
             now = time.monotonic()
             try:
                 await rooms.facilitator_tick()
+                job_failures["facilitator"] = 0
             except Exception:
-                pass
+                # Keep the scheduler alive, but never lose the error.
+                job_failures["facilitator"] = job_failures.get("facilitator", 0) + 1
+                log.exception("facilitator_tick failed (consecutive=%s)",
+                              job_failures["facilitator"])
             if now - last_run["live"] >= LIVE_MATCH_TICK_SECS:
                 last_run["live"] = now
                 await _run_db_job("live")
@@ -82,8 +95,14 @@ async def lifespan(app: FastAPI):
             elif kind == "weekly":
                 await asyncio.to_thread(run_clustering, db)
                 await asyncio.to_thread(send_digests, db, "weekly")
+            job_failures[kind] = 0
         except Exception:
-            pass  # a failed job run must never kill the scheduler
+            # A failed job run must never kill the scheduler — but swallowing
+            # it silently meant matching, clustering and digests could fail
+            # indefinitely with no signal anywhere.
+            job_failures[kind] = job_failures.get(kind, 0) + 1
+            log.exception("background job %r failed (consecutive=%s)",
+                          kind, job_failures[kind])
         finally:
             db.close()
 
@@ -94,9 +113,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CoLearn API", version="0.2.0", lifespan=lifespan)
 
+_settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3100"],
+    allow_origins=[o.strip() for o in _settings.cors_origins.split(",") if o.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -129,5 +149,9 @@ async def healthz() -> dict:
             checks["ollama"] = r.status_code == 200
     except Exception:
         pass
-    return {"ok": all(checks.values()), "checks": checks,
+    # A job failing repeatedly is a health problem even when the API answers.
+    stuck = {k: v for k, v in job_failures.items() if v >= 3}
+    return {"ok": all(checks.values()) and not stuck,
+            "checks": checks,
+            "failing_jobs": stuck,
             "llm_provider": s.llm_provider}

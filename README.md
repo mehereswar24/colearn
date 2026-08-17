@@ -62,6 +62,23 @@ python -m venv .venv
 All LLM work runs locally through Ollama by default (`LLM_PROVIDER=ollama`).
 Set `LLM_PROVIDER=claude` + `ANTHROPIC_API_KEY` in `.env` for hosted models.
 
+## Going beyond local dev
+
+`DEV_MODE=false` turns on the production checks: the app refuses to start with
+the placeholder `SECRET_KEY` (it signs unsubscribe links) or with
+`COOKIE_SECURE=false`. Set `CORS_ORIGINS` to your real origin(s).
+
+Two things stay single-process for now, and both announce themselves rather
+than failing silently: the rate limiter keeps counters in process memory, so it
+logs a warning when `WEB_CONCURRENCY`/`UVICORN_WORKERS` > 1 (every threshold is
+multiplied by the worker count); and background jobs that fail repeatedly show
+up as `failing_jobs` in `/healthz`, which flips `ok` to false after 3
+consecutive failures.
+
+Adding a column to a model? Append it to `_ADDITIVE_COLUMNS` in
+`backend/app/core/db.py` — `create_all()` only creates missing tables, so an
+existing database would otherwise keep the old shape.
+
 ## Gates
 
 No hosted CI — local gate scripts only:

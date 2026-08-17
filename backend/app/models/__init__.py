@@ -49,6 +49,9 @@ class VerificationCode(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
     code: Mapped[str]
     expires_at: Mapped[str]
+    # Per-account attempt counter. The per-IP rate limit alone left a 6-digit
+    # code brute-forceable by anyone able to rotate source addresses.
+    attempts: Mapped[int] = mapped_column(default=0)
 
 
 class LearningSession(Base):

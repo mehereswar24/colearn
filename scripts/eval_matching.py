@@ -42,12 +42,29 @@ def main() -> int:
     ).all()
     decoys_clean = len(decoy_snaps) == 0
 
-    # 2. Load profiles.
-    profiles = {p.user_id: p for p in db.scalars(select(UserProfile))}
+    # 2. Load profiles — CORPUS USERS ONLY.
+    #
+    # This previously loaded every profile in the database. The dev DB is the
+    # same one the app writes to, so any real account that had chatted was
+    # scored against the synthetic ground truth and counted as a false
+    # positive: two genuine accounts learning about transformers correctly
+    # matched u01/u02 and dragged precision from 1.00 to 0.44. The gate is
+    # defined over the frozen corpus, so it must only see the corpus.
+    all_profiles = {p.user_id: p for p in db.scalars(select(UserProfile))}
+    profiles = {u: p for u, p in all_profiles.items() if u in CORPUS}
+
     missing = [u for u in CORPUS if u not in profiles]
     if missing:
         print(f"FAIL: users without profiles: {missing}")
+        print("Seed the corpus first: "
+              "python scripts/seed_synthetic_users.py --fresh && "
+              "python scripts/run_pipeline.py")
         return 1
+
+    ignored = len(all_profiles) - len(profiles)
+    if ignored:
+        print(f"note: ignoring {ignored} non-corpus profile(s) in this database "
+              f"(real accounts do not belong in the Phase 0 gate)\n")
 
     label_sim = LabelSimilarity()
     all_labels = []

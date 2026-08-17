@@ -35,9 +35,28 @@ def get_current_user(
         raise HTTPException(401, "Account unavailable.")
     if user.banned:
         raise HTTPException(403, "Account suspended.")
-    sess.last_seen_at = now
-    db.commit()
+
+    # Only write when the stored value is meaningfully stale. This used to
+    # commit on EVERY authenticated request, which put a write transaction in
+    # the hot path of every endpoint — on SQLite, where writers serialise,
+    # that was the throughput ceiling for the whole API.
+    if _is_stale(sess.last_seen_at, now):
+        sess.last_seen_at = now
+        db.commit()
     return user
+
+
+LAST_SEEN_REFRESH_SECONDS = 300
+
+
+def _is_stale(last_seen: str | None, now_iso: str) -> bool:
+    if not last_seen:
+        return True
+    try:
+        delta = datetime.fromisoformat(now_iso) - datetime.fromisoformat(last_seen)
+    except ValueError:
+        return True
+    return delta.total_seconds() >= LAST_SEEN_REFRESH_SECONDS
 
 
 def require_not_muted(user: User) -> None:

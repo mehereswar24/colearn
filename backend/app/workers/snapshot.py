@@ -1,6 +1,7 @@
 """Snapshot worker (B5): windows a session's messages, extracts topics, embeds,
 persists TopicSnapshot rows, and refreshes the session vector (C1)."""
 import json
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
@@ -35,16 +36,22 @@ def window_text(win: list[Message]) -> str:
     )
 
 
-def sweep_pending(db: DbSession, active_days: int = 7) -> int:
+def sweep_pending(db: DbSession, active_days: int = 7,
+                  now: datetime | None = None) -> int:
     """Hourly retry net (B5): sessions with enough unprocessed messages whose
     inline snapshot attempt failed (e.g. one flaky LLM extraction) get another
-    pass, so a user who stops chatting right at the trigger still gets profiled."""
-    from datetime import datetime, timedelta, timezone
+    pass, so a user who stops chatting right at the trigger still gets profiled.
+
+    `now` is injectable so the active-window cutoff can be tested against a
+    fixed clock rather than wall time.
+    """
+    from datetime import timedelta, timezone
 
     from app.services import tutor
     from app.services.profiles import build_user_profile
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=active_days)).isoformat()
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=active_days)).isoformat()
     done = 0
     for sess in db.scalars(
         select(LearningSession).where(

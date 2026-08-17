@@ -13,6 +13,14 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-change-in-prod"
     token_budget_daily: int = 200_000
 
+    # Deployment posture. `dev_mode` off means production rules apply:
+    # the placeholder secret_key is refused and cookies must be Secure.
+    dev_mode: bool = True
+    cookie_secure: bool = False
+    cors_origins: str = "http://localhost:3100"
+    # How many wrong verification codes before the code is burned.
+    verification_max_attempts: int = 5
+
     # LLM
     llm_provider: str = "ollama"  # ollama | claude
     ollama_url: str = "http://localhost:11434"
@@ -43,4 +51,30 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    _assert_production_safe(settings)
+    return settings
+
+
+def _assert_production_safe(s: Settings) -> None:
+    """Refuse to boot with development defaults outside development.
+
+    secret_key signs the unsubscribe HMAC; shipping the placeholder would make
+    those links forgeable for any user id.
+    """
+    if s.dev_mode:
+        return
+    problems = []
+    if s.secret_key == "dev-secret-change-in-prod" or len(s.secret_key) < 32:
+        problems.append(
+            "secret_key is still the development placeholder (or is shorter "
+            "than 32 chars). Generate one with: "
+            'python -c "import secrets;print(secrets.token_hex(32))"')
+    if not s.cookie_secure:
+        problems.append(
+            "cookie_secure is off, so session cookies would be sent over "
+            "plaintext. Set COOKIE_SECURE=true.")
+    if problems:
+        raise RuntimeError(
+            "Refusing to start with DEV_MODE=false:\n  - "
+            + "\n  - ".join(problems))
